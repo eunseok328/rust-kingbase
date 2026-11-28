@@ -5,7 +5,7 @@ use std::io::{BufWriter, Write};
 const ERRCODES_TXT: &str = include_str!("errcodes.txt");
 
 pub fn build() {
-    let mut file = BufWriter::new(File::create("../tokio-postgres/src/error/sqlstate.rs").unwrap());
+    let mut file = BufWriter::new(File::create("../tokio-kingbase/src/error/sqlstate.rs").unwrap());
 
     let codes = parse_codes();
 
@@ -135,7 +135,7 @@ enum Inner {{"#,
 fn make_map(codes: &LinkedHashMap<String, Vec<String>>, file: &mut BufWriter<File>) {
     let mut builder = phf_codegen::Map::new();
     for (code, names) in codes {
-        builder.entry(&**code, format!("SqlState::{}", &names[0]));
+        builder.entry(&**code, format!("SqlState::{}", names[0]));
     }
     write!(
         file,

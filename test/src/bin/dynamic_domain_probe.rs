@@ -1,11 +1,10 @@
-use tokio_postgres::NoTls;
-
-const CONNECTION: &str =
-    "host=127.0.0.1 port=54322 user=system password=0319 dbname=test";
+use tokio_kingbase::NoTls;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (client, connection) = tokio_postgres::connect(CONNECTION, NoTls).await?;
+    let connection_url =
+        std::env::var("KINGBASE_TEST_URL").or_else(|_| std::env::var("KINGBASE_MYSQL_URL"))?;
+    let (client, connection) = tokio_kingbase::connect(&connection_url, NoTls).await?;
     tokio::spawn(async move {
         if let Err(error) = connection.await {
             eprintln!("Kingbase connection error: {error}");
@@ -25,16 +24,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let row = client.query_one(&statement, &[&42_i32]).await?;
     assert_eq!(row.get::<_, i32>(0), 42);
 
-    let text_statement = client
-        .prepare("SELECT CAST(? AS STRING) AS value")
-        .await?;
+    let text_statement = client.prepare("SELECT CAST(? AS STRING) AS value").await?;
     let text_parameter = &text_statement.params()[0];
     assert_eq!(text_parameter.name(), "STRING");
     assert_eq!(text_parameter.type_system(), None);
 
-    let text_row = client
-        .query_one(&text_statement, &[&"domain text"])
-        .await?;
+    let text_row = client.query_one(&text_statement, &[&"domain text"]).await?;
     assert_eq!(text_row.get::<_, String>(0), "domain text");
 
     let domain_oid = parameter.oid();

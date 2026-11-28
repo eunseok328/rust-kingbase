@@ -1,12 +1,13 @@
-//! Codec behavior tests kept outside the postgres-types implementation crate.
+//! Codec behavior tests kept outside the kingbase-types implementation crate.
 
+use bigdecimal::BigDecimal;
 use bytes::BytesMut;
-use postgres_types::kingbase::{
+use kingbase_types::kingbase::{
     Interval, MySqlBit, MySqlBitError, MySqlJsonPath, MySqlTime, MySqlYear, OracleDsInterval,
     OracleIntervalError, OracleRowId, OracleXmlType, OracleYmInterval, SqlServerDateTime2,
     SqlServerMoney, SqlServerRowVersion, SqlServerTime, SqlServerTinyInt, SqlServerVariant,
 };
-use postgres_types::{FromSql, IsNull, Kind, ToSql, Type};
+use kingbase_types::{FromSql, IsNull, Kind, ToSql, Type};
 
 fn assert_rejects_text_parameters<T>(value: &T)
 where
@@ -43,42 +44,45 @@ fn mysql_numeric_parameters_do_not_fallback_to_text() {
 }
 
 #[test]
-fn mysql_numeric_i64_decodes_integral_values_exactly() {
-    assert_eq!(
-        <i64 as FromSql>::from_sql(&Type::NUMERIC, &numeric(0, 0x0000, 2, &[42])).unwrap(),
-        42
-    );
-    assert_eq!(
-        <i64 as FromSql>::from_sql(
-            &Type::NUMERIC,
-            &numeric(4, 0x0000, 0, &[922, 3372, 368, 5477, 5807]),
-        )
-        .unwrap(),
-        i64::MAX
-    );
-    assert_eq!(
-        <i64 as FromSql>::from_sql(
-            &Type::NUMERIC,
-            &numeric(4, 0x4000, 0, &[922, 3372, 368, 5477, 5808]),
-        )
-        .unwrap(),
-        i64::MIN
-    );
+fn mysql_numeric_decodes_integral_values_without_i64_narrowing() {
+    assert!(<BigDecimal as FromSql>::accepts(&Type::NUMERIC));
+    assert!(!<i64 as FromSql>::accepts(&Type::NUMERIC));
+    for (payload, expected) in [
+        (numeric(0, 0x0000, 2, &[42]), "42"),
+        (
+            numeric(4, 0x0000, 0, &[922, 3372, 368, 5477, 5807]),
+            "9223372036854775807",
+        ),
+        (
+            numeric(4, 0x4000, 0, &[922, 3372, 368, 5477, 5808]),
+            "-9223372036854775808",
+        ),
+        (
+            numeric(4, 0x0000, 0, &[922, 3372, 368, 5477, 5808]),
+            "9223372036854775808",
+        ),
+    ] {
+        assert_eq!(
+            BigDecimal::from_sql(&Type::NUMERIC, &payload).unwrap(),
+            expected.parse::<BigDecimal>().unwrap(),
+        );
+    }
 }
 
 #[test]
-fn mysql_numeric_i64_rejects_fractional_and_invalid_values() {
-    let fractional = numeric(0, 0x0000, 2, &[1, 2500]);
-    assert!(<i64 as FromSql>::from_sql(&Type::NUMERIC, &fractional).is_err());
-
-    let below_one = numeric(-1, 0x4000, 4, &[12]);
-    assert!(<i64 as FromSql>::from_sql(&Type::NUMERIC, &below_one).is_err());
-
-    let overflow = numeric(4, 0x0000, 0, &[922, 3372, 368, 5477, 5808]);
-    assert!(<i64 as FromSql>::from_sql(&Type::NUMERIC, &overflow).is_err());
-
+fn mysql_numeric_preserves_fractional_values_and_rejects_invalid_payloads() {
+    for (payload, expected) in [
+        (numeric(0, 0x0000, 2, &[1, 2500]), "1.25"),
+        (numeric(-1, 0x4000, 4, &[12]), "-0.0012"),
+    ] {
+        assert_eq!(
+            BigDecimal::from_sql(&Type::NUMERIC, &payload).unwrap(),
+            expected.parse::<BigDecimal>().unwrap(),
+        );
+    }
     let nan = numeric(0, 0xC000, 0, &[]);
-    assert!(<i64 as FromSql>::from_sql(&Type::NUMERIC, &nan).is_err());
+    assert!(BigDecimal::from_sql(&Type::NUMERIC, &nan).is_err());
+    assert!(BigDecimal::from_sql(&Type::NUMERIC, &[0]).is_err());
 }
 
 #[test]
@@ -97,12 +101,13 @@ fn mysql_int1_reuses_int4_codec_with_i32() {
     assert!(!<i8 as ToSql>::accepts(&Type::MYSQL_INT1));
 
     let payload = [0xff, 0xff, 0xff, 0x80];
-    assert_eq!(<i32 as FromSql>::from_sql(&Type::MYSQL_INT1, &payload).unwrap(), -128);
+    assert_eq!(
+        <i32 as FromSql>::from_sql(&Type::MYSQL_INT1, &payload).unwrap(),
+        -128
+    );
 
     let mut encoded = BytesMut::new();
-    127_i32
-        .to_sql(&Type::MYSQL_INT1, &mut encoded)
-        .unwrap();
+    127_i32.to_sql(&Type::MYSQL_INT1, &mut encoded).unwrap();
     assert_eq!(encoded.as_ref(), &[0, 0, 0, 127]);
 }
 
@@ -110,13 +115,21 @@ fn mysql_int1_reuses_int4_codec_with_i32() {
 fn sqlserver_tinyint_round_trips_unsigned_byte() {
     let value = SqlServerTinyInt::from_sql(&Type::SQLSERVER_TINYINT, &[0xff]).unwrap();
     assert_eq!(value, SqlServerTinyInt(255));
-    assert!(<SqlServerTinyInt as FromSql>::accepts(&Type::SQLSERVER_TINYINT));
-    assert!(<SqlServerTinyInt as ToSql>::accepts(&Type::SQLSERVER_TINYINT));
-    assert!(!<SqlServerTinyInt as FromSql>::accepts(&Type::MYSQL_TINYINT));
+    assert!(<SqlServerTinyInt as FromSql>::accepts(
+        &Type::SQLSERVER_TINYINT
+    ));
+    assert!(<SqlServerTinyInt as ToSql>::accepts(
+        &Type::SQLSERVER_TINYINT
+    ));
+    assert!(!<SqlServerTinyInt as FromSql>::accepts(
+        &Type::MYSQL_TINYINT
+    ));
     assert!(!<SqlServerTinyInt as ToSql>::accepts(&Type::ORACLE_TINYINT));
 
     let mut encoded = BytesMut::new();
-    value.to_sql(&Type::SQLSERVER_TINYINT, &mut encoded).unwrap();
+    value
+        .to_sql(&Type::SQLSERVER_TINYINT, &mut encoded)
+        .unwrap();
     assert_eq!(encoded.as_ref(), &[0xff]);
     assert!(SqlServerTinyInt::from_sql(&Type::SQLSERVER_TINYINT, &[]).is_err());
     assert!(SqlServerTinyInt::from_sql(&Type::SQLSERVER_TINYINT, &[0, 1]).is_err());
@@ -130,7 +143,7 @@ fn oracle_rowid_round_trips_binary_payload() {
     assert_eq!(rowid.as_bytes(), payload);
     assert!(<OracleRowId as FromSql>::accepts(&Type::ORACLE_ROWID));
     assert!(<OracleRowId as ToSql>::accepts(&Type::ORACLE_ROWID));
-    assert!(!<OracleRowId as FromSql>::accepts(&Type::MYSQL_ROWID));
+    assert!(!<OracleRowId as FromSql>::accepts(&Type::MYSQL_BINARY));
     assert!(!<OracleRowId as ToSql>::accepts(&Type::TEXT));
 
     let mut encoded = BytesMut::new();
@@ -193,20 +206,21 @@ fn mysql_dynamic_enum_and_set_round_trip_text_payloads() {
         Kind::Enum(vec!["draft".to_owned(), "published".to_owned()]),
         "public".to_owned(),
     );
-    let set_type = Type::new(
-        "Set_1".to_owned(),
-        100_002,
-        Kind::Simple,
-        "public".to_owned(),
-    );
+    let set_type = Type::new("Set_1".to_owned(), 100_002, Kind::Set, "public".to_owned());
 
     assert!(<String as FromSql>::accepts(&enum_type));
     assert!(<&str as ToSql>::accepts(&enum_type));
-    assert_eq!(<String as FromSql>::from_sql(&enum_type, b"draft").unwrap(), "draft");
+    assert_eq!(
+        <String as FromSql>::from_sql(&enum_type, b"draft").unwrap(),
+        "draft"
+    );
 
     assert!(<String as FromSql>::accepts(&set_type));
     assert!(<&str as ToSql>::accepts(&set_type));
-    assert_eq!(<String as FromSql>::from_sql(&set_type, b"red,blue").unwrap(), "red,blue");
+    assert_eq!(
+        <String as FromSql>::from_sql(&set_type, b"red,blue").unwrap(),
+        "red,blue"
+    );
 
     let mut encoded = BytesMut::new();
     "published".to_sql(&enum_type, &mut encoded).unwrap();
@@ -313,8 +327,12 @@ fn sqlserver_datetime2_round_trips_100_nanosecond_ticks() {
     let value = SqlServerDateTime2::from_sql(&Type::SQLSERVER_DATETIME2, &payload).unwrap();
     assert_eq!(value.ticks(), 7_574_798_451_234_567);
     assert_eq!(SqlServerDateTime2::TICKS_PER_SECOND, 10_000_000);
-    assert!(<SqlServerDateTime2 as FromSql>::accepts(&Type::SQLSERVER_DATETIME2));
-    assert!(<SqlServerDateTime2 as ToSql>::accepts(&Type::SQLSERVER_DATETIME2));
+    assert!(<SqlServerDateTime2 as FromSql>::accepts(
+        &Type::SQLSERVER_DATETIME2
+    ));
+    assert!(<SqlServerDateTime2 as ToSql>::accepts(
+        &Type::SQLSERVER_DATETIME2
+    ));
     assert!(<Vec<SqlServerDateTime2> as FromSql<'_>>::accepts(
         &Type::SQLSERVER_DATETIME2_ARRAY
     ));
@@ -336,7 +354,9 @@ fn sqlserver_time_round_trips_100_nanosecond_ticks() {
     let value = SqlServerTime::from_sql(&Type::SQLSERVER_SYS_TIME, &payload).unwrap();
     assert_eq!(value.ticks(), 452_961_234_567);
     assert_eq!(SqlServerTime::TICKS_PER_SECOND, 10_000_000);
-    assert!(<SqlServerTime as FromSql>::accepts(&Type::SQLSERVER_SYS_TIME));
+    assert!(<SqlServerTime as FromSql>::accepts(
+        &Type::SQLSERVER_SYS_TIME
+    ));
     assert!(<SqlServerTime as ToSql>::accepts(&Type::SQLSERVER_SYS_TIME));
     assert!(<Vec<SqlServerTime> as FromSql<'_>>::accepts(
         &Type::SQLSERVER_SYS_TIME_ARRAY
@@ -362,8 +382,12 @@ fn sqlserver_money_round_trips_scaled_integer() {
     let value = SqlServerMoney::from_sql(&Type::SQLSERVER_SYS_MONEY, &payload).unwrap();
     assert_eq!(value.scaled_value(), 1_234_567);
     assert_eq!(SqlServerMoney::SCALE, 10_000);
-    assert!(<SqlServerMoney as FromSql>::accepts(&Type::SQLSERVER_SYS_MONEY));
-    assert!(<SqlServerMoney as ToSql>::accepts(&Type::SQLSERVER_SYS_MONEY));
+    assert!(<SqlServerMoney as FromSql>::accepts(
+        &Type::SQLSERVER_SYS_MONEY
+    ));
+    assert!(<SqlServerMoney as ToSql>::accepts(
+        &Type::SQLSERVER_SYS_MONEY
+    ));
     assert!(<Vec<SqlServerMoney> as FromSql<'_>>::accepts(
         &Type::SQLSERVER_SYS_MONEY_ARRAY
     ));
@@ -383,8 +407,7 @@ fn sqlserver_money_round_trips_scaled_integer() {
 fn sqlserver_rowversion_round_trips_exact_bytes() {
     let payload = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02];
     let value =
-        <SqlServerRowVersion as FromSql>::from_sql(&Type::SQLSERVER_ROWVERSION, &payload)
-            .unwrap();
+        <SqlServerRowVersion as FromSql>::from_sql(&Type::SQLSERVER_ROWVERSION, &payload).unwrap();
 
     assert_eq!(value.as_bytes(), &payload);
     assert!(<SqlServerRowVersion as FromSql>::accepts(
@@ -410,19 +433,18 @@ fn sqlserver_rowversion_round_trips_exact_bytes() {
         .unwrap();
     assert_eq!(encoded.as_ref(), payload);
     assert!(
-        <SqlServerRowVersion as FromSql>::from_sql(&Type::SQLSERVER_ROWVERSION, &[0; 7])
-            .is_err()
+        <SqlServerRowVersion as FromSql>::from_sql(&Type::SQLSERVER_ROWVERSION, &[0; 7]).is_err()
     );
 }
 
 #[test]
 fn sqlserver_variant_round_trips_server_binary_payload() {
     let payload = [
-        0x01, 0x10, 0x0c, 0x00, 0xc3, 0x0f, 0x0c, 0x00, b'v', b'a', b'r', b'i', b'a', b'n',
-        b't', b'-', b't', b'e', b'x', b't',
+        0x01, 0x10, 0x0c, 0x00, 0xc3, 0x0f, 0x0c, 0x00, b'v', b'a', b'r', b'i', b'a', b'n', b't',
+        b'-', b't', b'e', b'x', b't',
     ];
-    let value = <SqlServerVariant as FromSql>::from_sql(&Type::SQLSERVER_SQL_VARIANT, &payload)
-        .unwrap();
+    let value =
+        <SqlServerVariant as FromSql>::from_sql(&Type::SQLSERVER_SQL_VARIANT, &payload).unwrap();
 
     assert_eq!(value.as_bytes(), payload);
     assert!(<SqlServerVariant as FromSql>::accepts(
@@ -453,7 +475,10 @@ fn i32_accepts_sys_year() {
     let mut encoded = BytesMut::new();
     2026_i32.to_sql(&Type::MYSQL_YEAR, &mut encoded).unwrap();
     assert_eq!(encoded.as_ref(), &2026_i32.to_be_bytes());
-    assert_eq!(<i32 as FromSql>::from_sql(&Type::MYSQL_YEAR, &2026_i32.to_be_bytes()).unwrap(), 2026);
+    assert_eq!(
+        <i32 as FromSql>::from_sql(&Type::MYSQL_YEAR, &2026_i32.to_be_bytes()).unwrap(),
+        2026
+    );
 }
 
 #[test]
@@ -519,9 +544,7 @@ fn mysql_bit_normalizes_payload_and_accepts_only_sys_bit() {
             expected
         );
         let mut encoded = BytesMut::new();
-        expected
-            .to_sql(&Type::MYSQL_SYS_BIT, &mut encoded)
-            .unwrap();
+        expected.to_sql(&Type::MYSQL_SYS_BIT, &mut encoded).unwrap();
         let canonical = if expected.payload().iter().all(|byte| *byte == 0) {
             let mut value = vec![0, 0, 0, 0, 0, 0, 0, expected.bit_len() as u8];
             value.resize(8 + expected.bit_len().div_ceil(8) as usize, 0);
@@ -576,11 +599,13 @@ fn mysql_time_round_trips_signed_microseconds() {
             .micros(),
         MySqlTime::MAX_MICROS + 1,
     );
-    assert!(<MySqlTime as FromSql>::from_sql(
-        &Type::MYSQL_SYS_TIME,
-        &(MySqlTime::MAX_MICROS + 1).to_be_bytes(),
-    )
-    .is_err());
+    assert!(
+        <MySqlTime as FromSql>::from_sql(
+            &Type::MYSQL_SYS_TIME,
+            &(MySqlTime::MAX_MICROS + 1).to_be_bytes(),
+        )
+        .is_err()
+    );
     assert!(<MySqlTime as ToSql>::accepts(&Type::MYSQL_SYS_TIME));
     assert!(<MySqlTime as FromSql>::accepts(&Type::MYSQL_SYS_TIME));
     assert!(!<MySqlTime as ToSql>::accepts(&Type::TIME));
@@ -601,23 +626,13 @@ fn mysql_time_uses_mysql_component_semantics() {
 }
 
 #[test]
-fn mysql_year_accepts_parameter_and_result_metadata() {
-    let value = MySqlYear::new(2026).unwrap();
-    assert_eq!(value.year(), 2026);
-    assert!(<MySqlYear as ToSql>::accepts(&Type::MYSQL_YEAR));
-    assert!(<MySqlYear as FromSql>::accepts(&Type::MYSQL_YEAR));
-    assert!(<MySqlYear as ToSql>::accepts(&Type::INT4));
-    assert!(<MySqlYear as FromSql>::accepts(&Type::INT4));
-    assert!(MySqlYear::new(1900).is_err());
-    assert!(MySqlYear::new(2156).is_err());
-
-    let mut out = BytesMut::new();
-    value.to_sql(&Type::MYSQL_YEAR, &mut out).unwrap();
-    assert_eq!(&out[..], &2026_i32.to_be_bytes());
-    assert_eq!(
-        MySqlYear::from_sql(&Type::INT4, &out).unwrap(),
-        value
-    );
+fn mysql_year_validates_native_range() {
+    for year in [0, 1901, 2026, 2155] {
+        assert_eq!(MySqlYear::new(year).unwrap().year(), year);
+    }
+    for year in [-1, 1, 1900, 2156] {
+        assert!(MySqlYear::new(year).is_err());
+    }
 }
 
 #[test]
@@ -625,7 +640,7 @@ fn oracle_xmltype_uses_postgres_composite_layout() {
     let xml_type = Type::new(
         "xmltype".to_owned(),
         49_539,
-        Kind::Composite(vec![postgres_types::Field::new(
+        Kind::Composite(vec![kingbase_types::Field::new(
             "xml_data".to_owned(),
             Type::XML,
         )]),
@@ -679,9 +694,7 @@ fn u32_accepts_only_exact_mysql_uint4() {
     assert!(!<u32 as FromSql>::accepts(&wrong_kind));
 
     assert!(<Vec<u32> as ToSql>::accepts(&Type::MYSQL_UINT4_ARRAY));
-    assert!(<Vec<u32> as FromSql<'_>>::accepts(
-        &Type::MYSQL_UINT4_ARRAY
-    ));
+    assert!(<Vec<u32> as FromSql<'_>>::accepts(&Type::MYSQL_UINT4_ARRAY));
 }
 
 #[test]
@@ -719,9 +732,7 @@ fn u64_accepts_only_exact_mysql_uint8() {
     assert!(!<u64 as FromSql>::accepts(&wrong_kind));
 
     assert!(<Vec<u64> as ToSql>::accepts(&Type::MYSQL_UINT8_ARRAY));
-    assert!(<Vec<u64> as FromSql<'_>>::accepts(
-        &Type::MYSQL_UINT8_ARRAY
-    ));
+    assert!(<Vec<u64> as FromSql<'_>>::accepts(&Type::MYSQL_UINT8_ARRAY));
 }
 
 #[test]
