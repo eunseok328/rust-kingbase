@@ -21,7 +21,7 @@ async fn smoke_test(s: &str) {
 }
 
 #[tokio::test]
-#[ignore] // FIXME doesn't work with our docker-based tests :(
+#[ignore] // Requires a local test server listening on this Unix socket.
 async fn unix_socket() {
     smoke_test("host=/var/run/postgresql port=5433 user=postgres").await;
 }

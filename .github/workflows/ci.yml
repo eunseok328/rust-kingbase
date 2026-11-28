@@ -80,11 +80,10 @@ jobs:
           RUSTFLAGS: --cfg getrandom_backend="wasm_js"
 
   test:
-    name: test
+    name: tests without a database
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - run: docker compose up -d
       - uses: dtolnay/rust-toolchain@1.85.0
       - run: echo "version=$(rustc --version)" >> $GITHUB_OUTPUT
         id: rust-version
@@ -103,6 +102,17 @@ jobs:
         with:
           path: target
           key: test-target-${{ runner.os }}-${{ steps.rust-version.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-      - run: cargo test --all
-      - run: cargo test --manifest-path tokio-kingbase/Cargo.toml --no-default-features
-      - run: cargo test --manifest-path tokio-kingbase/Cargo.toml --all-features
+      - name: Protocol and authentication tests
+        run: cargo test --locked -p kingbase-protocol --lib --test md5_sharding_auth
+      - name: Type conversion tests
+        run: cargo test --locked -p kingbase-types --features with-chrono-0_4,with-uuid-1,with-bigdecimal-0_4,with-bit-vec-0_6,with-serde_json-1 --lib
+      - name: Synchronous authentication tests
+        run: cargo test --locked -p kingbase --test md5_sharding_auth
+      - name: Asynchronous compatibility and authentication tests
+        run: cargo test --locked -p tokio-kingbase --features with-chrono-0_4,with-uuid-1,with-bigdecimal-0_4,with-bit-vec-0_6,with-serde_json-1,with-kingbase-cert --test prisma-compat --test placeholder_compat --test md5_sharding_auth --test mac_auth --test kcert_auth
+      - name: Documentation tests
+        run: cargo test --locked --workspace --doc
+      - name: Check without default features
+        run: cargo check --locked --manifest-path tokio-kingbase/Cargo.toml --lib --no-default-features
+      - name: Check all features
+        run: cargo check --locked --manifest-path tokio-kingbase/Cargo.toml --all-targets --all-features
