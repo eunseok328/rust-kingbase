@@ -167,10 +167,6 @@ fn encode(
 }
 
 pub(crate) async fn get_type(client: &Arc<InnerClient>, oid: Oid) -> Result<Type, Error> {
-    if oid == 0 {
-        return Ok(Type::UNKNOWN);
-    }
-
     let type_system = client.type_system();
 
     if let Some(type_) = client.type_(type_system, oid) {
