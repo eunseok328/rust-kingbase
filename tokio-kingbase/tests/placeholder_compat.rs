@@ -268,21 +268,82 @@ fn sqlserver_preserves_local_variables_procedure_labels_and_system_variables() {
 }
 
 #[test]
-fn sqlserver_rejects_ambiguous_assignments_and_module_definitions() {
+fn sqlserver_rewrites_parameters_in_comparisons() {
+    for operator in ["!=", ">=", "<=", "<>", "!<", "!>"] {
+        let sql = format!("SELECT @x {operator} 1;");
+        assert_eq!(
+            rewrite(CompatibleMode::SqlServer, &sql),
+            format!("SELECT $1 {operator} 1;"),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        rewrite(CompatibleMode::SqlServer, "SELECT -@x = 1"),
+        "SELECT -$1 = 1"
+    );
+}
+
+#[test]
+fn sqlserver_rewrites_queries_with_module_keywords_in_expressions() {
+    for expression in [
+        "a.create.function",
+        "a.create /* field separator */ .function",
+        "create - proc",
+        "alter + trigger",
+    ] {
+        let sql = format!("SELECT {expression} FROM t WHERE id = @id;");
+        assert_eq!(
+            rewrite(CompatibleMode::SqlServer, &sql),
+            format!("SELECT {expression} FROM t WHERE id = $1;"),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn sqlserver_rejects_ambiguous_assignments() {
     for sql in [
         "SET @unknown = @value",
         "SELECT @unknown = @value",
+        "SET @unknown += @value",
+        "SELECT @unknown -= @value",
+    ] {
+        let error = rewrite_query(
+            CompatibleMode::SqlServer,
+            SqlParseSettings::default(),
+            sql,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{sql}");
+        assert!(
+            error.to_string().contains("ambiguous SQL Server variable"),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn sqlserver_rejects_parameterized_module_definitions() {
+    for sql in [
         "CREATE PROCEDURE p @arg INT AS SELECT @arg",
         "CREATE OR ALTER FUNCTION f(@arg INT) RETURNS INT AS SELECT @arg",
+        "-- module DDL\nALTER /* definition */ PROC p @arg INT AS SELECT @arg",
+        "SELECT 1; CREATE TRIGGER tr ON t AFTER INSERT AS SELECT @value",
     ] {
+        let error = rewrite_query(
+            CompatibleMode::SqlServer,
+            SqlParseSettings::default(),
+            sql,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{sql}");
         assert!(
-            rewrite_query(
-                CompatibleMode::SqlServer,
-                SqlParseSettings::default(),
-                sql,
-                &[]
-            )
-            .is_err()
+            error
+                .to_string()
+                .contains("send the DDL with batch_execute"),
+            "{sql}"
         );
     }
 }

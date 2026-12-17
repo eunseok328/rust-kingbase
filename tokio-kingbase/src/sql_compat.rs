@@ -114,15 +114,15 @@ pub(crate) fn rewrite_query<'a>(
                 if declared.contains(&variable_name) {
                     continue;
                 }
-                let followed_by_equals = tokens
-                    .get(index + 1)
-                    .is_some_and(|next| matches!(next.kind, TokenKind::Equals));
-                if in_exec && followed_by_equals {
+                let next_kind = tokens.get(index + 1).map(|next| next.kind);
+                if in_exec && matches!(next_kind, Some(TokenKind::Equals)) {
                     // EXEC proc @argument = @external: the label is not a bind.
                     continue;
                 }
-                if followed_by_equals
-                    && index > 0
+                if matches!(
+                    next_kind,
+                    Some(TokenKind::Equals | TokenKind::CompoundAssignment)
+                ) && index > 0
                     && matches!(
                         tokens[index - 1].kind,
                         TokenKind::Word(word) if word.eq_ignore_ascii_case("SET") || word.eq_ignore_ascii_case("SELECT")
@@ -364,6 +364,8 @@ enum TokenKind<'a> {
     LeftParen,
     RightParen,
     Equals,
+    CompoundAssignment,
+    Other,
 }
 
 #[derive(Clone, Copy)]
@@ -400,19 +402,18 @@ fn tokens(mode: CompatibleMode, settings: SqlParseSettings, query: &str) -> Vec<
                 continue;
             }
         }
-        if matches!(bytes[i], b'e' | b'E') && bytes.get(i + 1) == Some(&b'\'') {
-            i = skip_single_quote(bytes, i + 1, true);
-            continue;
-        }
-
         let kind = match bytes[i] {
+            b'e' | b'E' if bytes.get(i + 1) == Some(&b'\'') => {
+                i = skip_single_quote(bytes, i + 1, true);
+                TokenKind::Other
+            }
             b'\'' => {
                 i = skip_single_quote(bytes, i, !settings.standard_conforming_strings);
-                continue;
+                TokenKind::Other
             }
             b'"' => {
                 i = skip_quoted_identifier(bytes, i, b'"');
-                continue;
+                TokenKind::Other
             }
             b'\x60' if backquote_identifiers => {
                 i = skip_quoted_identifier(bytes, i, b'\x60');
@@ -420,7 +421,7 @@ fn tokens(mode: CompatibleMode, settings: SqlParseSettings, query: &str) -> Vec<
             }
             b'[' if mode == CompatibleMode::SqlServer => {
                 i = skip_sqlserver_bracket(bytes, i);
-                continue;
+                TokenKind::Other
             }
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
                 // KES accepts -- without the whitespace required by MySQL.
@@ -442,15 +443,19 @@ fn tokens(mode: CompatibleMode, settings: SqlParseSettings, query: &str) -> Vec<
             b'$' => {
                 if let Some(end) = skip_dollar_quote(query, i) {
                     i = end;
-                    continue;
-                }
-                let end = ascii_digits_end(bytes, i + 1);
-                if let Some(index) = parse_positive_parameter(&query[i + 1..end]) {
-                    i = end;
-                    TokenKind::Explicit(index)
+                    TokenKind::Other
                 } else {
-                    i += 1;
-                    continue;
+                    let end = ascii_digits_end(bytes, i + 1);
+                    match parse_positive_parameter(&query[i + 1..end]) {
+                        Some(index) => {
+                            i = end;
+                            TokenKind::Explicit(index)
+                        }
+                        None => {
+                            i += 1;
+                            TokenKind::Other
+                        }
+                    }
                 }
             }
             b'?' if mode == CompatibleMode::Mysql => {
@@ -486,15 +491,16 @@ fn tokens(mode: CompatibleMode, settings: SqlParseSettings, query: &str) -> Vec<
                 let name_start = i + 1;
                 if bytes.get(name_start) == Some(&b'@') {
                     i = identifier_end(query, name_start + 1, mode).max(name_start + 1);
-                    continue;
+                    TokenKind::Other
+                } else {
+                    let end = identifier_end(query, name_start, mode);
+                    i = end;
+                    if end == name_start {
+                        TokenKind::Other
+                    } else {
+                        TokenKind::Named(&query[name_start..end])
+                    }
                 }
-                let end = identifier_end(query, name_start, mode);
-                if end == name_start {
-                    i += 1;
-                    continue;
-                }
-                i = end;
-                TokenKind::Named(&query[name_start..end])
             }
             b',' => {
                 i += 1;
@@ -512,6 +518,22 @@ fn tokens(mode: CompatibleMode, settings: SqlParseSettings, query: &str) -> Vec<
                 i += 1;
                 TokenKind::RightParen
             }
+            b'!' | b'<' | b'>'
+                if mode == CompatibleMode::SqlServer
+                    && matches!(
+                        (bytes[i], bytes.get(i + 1)),
+                        (_, Some(b'=')) | (b'<', Some(b'>')) | (b'!', Some(b'<' | b'>'))
+                    ) =>
+            {
+                i += 2;
+                TokenKind::Other
+            }
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'^' | b'|'
+                if mode == CompatibleMode::SqlServer && bytes.get(i + 1) == Some(&b'=') =>
+            {
+                i += 2;
+                TokenKind::CompoundAssignment
+            }
             b'=' => {
                 i += 1;
                 TokenKind::Equals
@@ -523,10 +545,17 @@ fn tokens(mode: CompatibleMode, settings: SqlParseSettings, query: &str) -> Vec<
                     TokenKind::Word(&query[start..i])
                 } else {
                     i += ch.len_utf8();
-                    continue;
+                    if ch.is_whitespace() {
+                        continue;
+                    }
+                    TokenKind::Other
                 }
             }
         };
+        // SQL Server's assignment and DDL checks depend on token adjacency.
+        if matches!(kind, TokenKind::Other) && mode != CompatibleMode::SqlServer {
+            continue;
+        }
         tokens.push(Token {
             kind,
             start,
@@ -620,15 +649,28 @@ fn is_sqlserver_statement_start(word: &str) -> bool {
 }
 
 fn is_sqlserver_module_definition(tokens: &[Token<'_>]) -> bool {
-    tokens.windows(2).any(|pair| {
-        matches!(pair[0].kind, TokenKind::Word(word) if word.eq_ignore_ascii_case("CREATE") || word.eq_ignore_ascii_case("ALTER"))
-            && matches!(pair[1].kind, TokenKind::Word(word) if ["PROC", "PROCEDURE", "FUNCTION", "TRIGGER"].iter().any(|kind| word.eq_ignore_ascii_case(kind)))
-    }) || tokens.windows(4).any(|part| {
-        matches!(part[0].kind, TokenKind::Word(word) if word.eq_ignore_ascii_case("CREATE"))
-            && matches!(part[1].kind, TokenKind::Word(word) if word.eq_ignore_ascii_case("OR"))
-            && matches!(part[2].kind, TokenKind::Word(word) if word.eq_ignore_ascii_case("ALTER"))
-            && matches!(part[3].kind, TokenKind::Word(word) if ["PROC", "PROCEDURE", "FUNCTION", "TRIGGER"].iter().any(|kind| word.eq_ignore_ascii_case(kind)))
-    })
+    tokens
+        .split(|token| matches!(token.kind, TokenKind::Semicolon))
+        .any(|statement| {
+            let keyword_at = |index: usize, keyword: &str| {
+                matches!(statement.get(index).map(|token| token.kind),
+                    Some(TokenKind::Word(word)) if word.eq_ignore_ascii_case(keyword))
+            };
+            let module_index = if keyword_at(0, "CREATE") {
+                if keyword_at(1, "OR") && keyword_at(2, "ALTER") {
+                    3
+                } else {
+                    1
+                }
+            } else if keyword_at(0, "ALTER") {
+                1
+            } else {
+                return false;
+            };
+            ["PROC", "PROCEDURE", "FUNCTION", "TRIGGER"]
+                .iter()
+                .any(|kind| keyword_at(module_index, kind))
+        })
 }
 
 fn next_parameter(used: &mut HashSet<u32>, next: &mut u32) -> io::Result<u32> {
