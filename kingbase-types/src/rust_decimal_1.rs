@@ -7,6 +7,9 @@ use crate::{FromSql, IsNull, ToSql, Type};
 const SIGN_POS: u16 = 0x0000;
 const SIGN_NEG: u16 = 0x4000;
 const SIGN_NAN: u16 = 0xC000;
+const SIGN_PINF: u16 = 0xD000;
+const SIGN_NINF: u16 = 0xF000;
+const MAX_DSCALE: i16 = 0x3FFF;
 
 impl<'a> FromSql<'a> for Decimal {
     fn from_sql(_: &Type, raw: &[u8]) -> Result<Decimal, Box<dyn Error + Sync + Send>> {
@@ -66,7 +69,10 @@ impl Numeric {
             return Err("invalid DECIMAL value".into());
         }
 
-        let dscale = i16::try_from(fractional.len()).map_err(|_| "NUMERIC scale out of range")?;
+        if fractional.len() > MAX_DSCALE as usize {
+            return Err("NUMERIC scale out of range".into());
+        }
+        let dscale = fractional.len() as i16;
         let integer = integer.trim_start_matches('0');
         let integer_len = integer.len();
         let coefficient = format!("{integer}{fractional}");
@@ -146,11 +152,17 @@ fn numeric_to_string(mut raw: &[u8]) -> Result<String, Box<dyn Error + Sync + Se
     let weight = raw.get_i16();
     let sign = raw.get_u16();
     let dscale = raw.get_i16();
-    if ndigits < 0 || dscale < 0 || raw.len() != ndigits as usize * 2 {
+    if ndigits < 0 || raw.len() != ndigits as usize * 2 {
         return Err("invalid NUMERIC value".into());
+    }
+    if !(0..=MAX_DSCALE).contains(&dscale) {
+        return Err("NUMERIC scale out of range".into());
     }
     if sign == SIGN_NAN {
         return Err("NaN NUMERIC values are not supported for Decimal".into());
+    }
+    if matches!(sign, SIGN_PINF | SIGN_NINF) {
+        return Err("Infinity NUMERIC values are not supported for Decimal".into());
     }
     if sign != SIGN_POS && sign != SIGN_NEG {
         return Err("invalid NUMERIC sign".into());
@@ -199,6 +211,9 @@ fn numeric_to_string(mut raw: &[u8]) -> Result<String, Box<dyn Error + Sync + Se
     let start = decimal_groups.max(0) as usize;
     for digit in digits.iter().skip(start) {
         fractional.push_str(&format!("{digit:04}"));
+    }
+    if fractional.len() > dscale && fractional.as_bytes()[dscale..].iter().any(|&b| b != b'0') {
+        return Err("NUMERIC fractional digits exceed declared scale".into());
     }
     fractional.truncate(dscale);
     while fractional.len() < dscale {
@@ -352,5 +367,53 @@ mod tests {
         let value = Decimal::from_sql(&Type::NUMERIC, &raw).unwrap();
         assert_eq!(value.to_string(), "123.4500");
         assert_eq!(value.scale(), 4);
+    }
+
+    #[test]
+    fn rejects_nonzero_fractional_digits_beyond_scale() {
+        for raw in [
+            numeric(-1, SIGN_POS, 2, &[1234]),
+            numeric(-1, SIGN_NEG, 4, &[1234, 1]),
+        ] {
+            let error = Decimal::from_sql(&Type::NUMERIC, &raw).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("fractional digits exceed declared scale")
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_fractional_group_padding() {
+        let raw = numeric(-1, SIGN_POS, 2, &[1200]);
+        let value = Decimal::from_sql(&Type::NUMERIC, &raw).unwrap();
+        assert_eq!(value.to_string(), "0.12");
+    }
+
+    #[test]
+    fn validates_numeric_scale_boundary() {
+        let raw = numeric(-1, SIGN_POS, 16_383, &[1200]);
+        assert_eq!(
+            Decimal::from_sql(&Type::NUMERIC, &raw).unwrap(),
+            decimal("0.12")
+        );
+
+        let raw = numeric(0, SIGN_POS, 16_384, &[]);
+        let error = Decimal::from_sql(&Type::NUMERIC, &raw).unwrap_err();
+        assert!(error.to_string().contains("scale out of range"));
+    }
+
+    #[test]
+    fn rejects_numeric_infinities() {
+        for sign in [0xD000, 0xF000] {
+            let raw = numeric(0, sign, 0, &[]);
+            let error = Decimal::from_sql(&Type::NUMERIC, &raw).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Infinity NUMERIC values are not supported")
+            );
+        }
     }
 }
