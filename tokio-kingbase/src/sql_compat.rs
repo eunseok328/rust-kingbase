@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::ops::Range;
 
 use crate::client::CompatibleMode;
 use kingbase_types::{Kind, Type};
@@ -93,29 +94,30 @@ pub(crate) fn rewrite_query<'a>(
     let mut next = 1;
     let mut output = None::<String>;
     let mut last = 0;
-    let mut in_exec = false;
+    let mut exec_ranges = if mode == CompatibleMode::SqlServer {
+        sqlserver_exec_ranges(&tokens)
+    } else {
+        Vec::new()
+    }
+    .into_iter()
+    .peekable();
 
     for (index, token) in tokens.iter().enumerate() {
         let slot = match token.kind {
-            TokenKind::Word(word) if mode == CompatibleMode::SqlServer => {
-                if word.eq_ignore_ascii_case("EXEC") || word.eq_ignore_ascii_case("EXECUTE") {
-                    in_exec = true;
-                } else if is_sqlserver_statement_start(word) {
-                    in_exec = false;
-                }
-                continue;
-            }
-            TokenKind::Semicolon => {
-                in_exec = false;
-                continue;
-            }
             TokenKind::Named(name) if mode == CompatibleMode::SqlServer => {
                 let variable_name = name.to_lowercase();
                 if declared.contains(&variable_name) {
                     continue;
                 }
                 let next_kind = tokens.get(index + 1).map(|next| next.kind);
-                if in_exec && matches!(next_kind, Some(TokenKind::Equals)) {
+                while exec_ranges.peek().is_some_and(|range| index >= range.end) {
+                    exec_ranges.next();
+                }
+                if exec_ranges
+                    .peek()
+                    .is_some_and(|range| range.contains(&index))
+                    && matches!(next_kind, Some(TokenKind::Equals))
+                {
                     // EXEC proc @argument = @external: the label is not a bind.
                     continue;
                 }
@@ -195,39 +197,12 @@ pub(crate) fn rewrite_query<'a>(
     let mut variable_id = 0_u32;
     let mut output = String::new();
     let mut last = 0;
-    let mut index = 0;
 
-    while index < tokens.len() {
-        let token = &tokens[index];
-        let is_exec = matches!(token.kind, TokenKind::Word(word)
-            if word.eq_ignore_ascii_case("EXEC") || word.eq_ignore_ascii_case("EXECUTE"));
-        // A qualified identifier can itself contain an EXEC keyword.
-        if !is_exec || rewritten[..token.start].trim_end().ends_with('.') {
-            index += 1;
-            continue;
-        }
-
-        let mut end = index + 1;
-        let mut depth = 0_usize;
-        while end < tokens.len() {
-            match tokens[end].kind {
-                TokenKind::Semicolon if depth == 0 => break,
-                TokenKind::Word(word)
-                    if depth == 0
-                        && !rewritten[..tokens[end].start].trim_end().ends_with('.')
-                        && is_sqlserver_exec_boundary(word) =>
-                {
-                    break;
-                }
-                TokenKind::LeftParen => depth += 1,
-                TokenKind::RightParen => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            end += 1;
-        }
-
+    for range in sqlserver_exec_ranges(&tokens) {
+        let token = &tokens[range.start];
+        let end = range.end;
         let mut arguments = Vec::new();
-        for position in index + 1..end.saturating_sub(2) {
+        for position in range.start + 1..end.saturating_sub(2) {
             if let (TokenKind::Named(_), TokenKind::Equals, TokenKind::Explicit(slot)) = (
                 &tokens[position].kind,
                 &tokens[position + 1].kind,
@@ -244,7 +219,6 @@ pub(crate) fn rewrite_query<'a>(
             }
         }
         if arguments.is_empty() {
-            index = end;
             continue;
         }
 
@@ -286,7 +260,6 @@ pub(crate) fn rewrite_query<'a>(
         // Terminate any trailing line comment before closing the generated block.
         output.push_str("\n; END\n");
         last = statement_end;
-        index = end;
     }
     if last == 0 {
         Ok(rewritten)
@@ -330,7 +303,85 @@ fn sqlserver_exec_variable_type(type_: &Type) -> io::Result<String> {
     }
 }
 
-#[cfg_attr(test, allow(dead_code))]
+fn sqlserver_exec_ranges(tokens: &[Token<'_>]) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = None;
+    let mut depth = 0_usize;
+
+    for (index, token) in tokens.iter().enumerate() {
+        let previous = index.checked_sub(1).map(|index| tokens[index].kind);
+        let next = tokens.get(index + 1).map(|token| token.kind);
+        match token.kind {
+            TokenKind::LeftParen => depth += 1,
+            TokenKind::RightParen => depth = depth.saturating_sub(1),
+            TokenKind::Semicolon if depth == 0 => {
+                if let Some(start) = start.take() {
+                    ranges.push(start..index);
+                }
+            }
+            TokenKind::Word(word)
+                if depth == 0
+                    && !matches!(previous, Some(TokenKind::Dot))
+                    && !matches!(next, Some(TokenKind::Dot)) =>
+            {
+                if is_sqlserver_exec_boundary(word) {
+                    if let Some(start) = start.take() {
+                        ranges.push(start..index);
+                    }
+                }
+                if (word.eq_ignore_ascii_case("EXEC") || word.eq_ignore_ascii_case("EXECUTE"))
+                    && sqlserver_exec_has_procedure_target(previous, next)
+                {
+                    start = Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = start {
+        ranges.push(start..tokens.len());
+    }
+    ranges
+}
+
+fn sqlserver_exec_has_procedure_target(
+    previous: Option<TokenKind<'_>>,
+    next: Option<TokenKind<'_>>,
+) -> bool {
+    // A semicolon can be omitted between statements and after an IF condition.
+    // Require a procedure target and reject positions that expect an expression
+    // or identifier, such as SELECT EXEC or WHERE col = EXEC.
+    let follows_expression_keyword = |word: &str| {
+        [
+            "SELECT", "DISTINCT", "ALL", "TOP", "AS", "FROM", "JOIN", "APPLY", "WHERE", "ON",
+            "AND", "OR", "NOT", "WHEN", "THEN", "BY", "INTO", "INSERT", "UPDATE", "DELETE",
+            "MERGE", "SET", "WITH", "IF", "WHILE",
+        ]
+        .iter()
+        .any(|keyword| word.eq_ignore_ascii_case(keyword))
+    };
+    let can_start = match previous {
+        Some(TokenKind::Word(word)) => !follows_expression_keyword(word),
+        None
+        | Some(
+            TokenKind::Semicolon
+            | TokenKind::RightParen
+            | TokenKind::Named(_)
+            | TokenKind::Explicit(_)
+            | TokenKind::Opaque,
+        ) => true,
+        _ => false,
+    };
+    can_start
+        && match next {
+            Some(TokenKind::Word(word)) => {
+                !is_sqlserver_exec_boundary(word) && !follows_expression_keyword(word)
+            }
+            Some(TokenKind::Named(_) | TokenKind::Explicit(_) | TokenKind::Opaque) => true,
+            _ => false,
+        }
+}
+
 fn is_sqlserver_exec_boundary(word: &str) -> bool {
     is_sqlserver_statement_start(word)
         || [
@@ -365,6 +416,8 @@ enum TokenKind<'a> {
     RightParen,
     Equals,
     CompoundAssignment,
+    Dot,
+    Opaque,
     Other,
 }
 
@@ -405,15 +458,15 @@ fn tokens(mode: CompatibleMode, settings: SqlParseSettings, query: &str) -> Vec<
         let kind = match bytes[i] {
             b'e' | b'E' if bytes.get(i + 1) == Some(&b'\'') => {
                 i = skip_single_quote(bytes, i + 1, true);
-                TokenKind::Other
+                TokenKind::Opaque
             }
             b'\'' => {
                 i = skip_single_quote(bytes, i, !settings.standard_conforming_strings);
-                TokenKind::Other
+                TokenKind::Opaque
             }
             b'"' => {
                 i = skip_quoted_identifier(bytes, i, b'"');
-                TokenKind::Other
+                TokenKind::Opaque
             }
             b'\x60' if backquote_identifiers => {
                 i = skip_quoted_identifier(bytes, i, b'\x60');
@@ -421,7 +474,7 @@ fn tokens(mode: CompatibleMode, settings: SqlParseSettings, query: &str) -> Vec<
             }
             b'[' if mode == CompatibleMode::SqlServer => {
                 i = skip_sqlserver_bracket(bytes, i);
-                TokenKind::Other
+                TokenKind::Opaque
             }
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
                 // KES accepts -- without the whitespace required by MySQL.
@@ -443,7 +496,7 @@ fn tokens(mode: CompatibleMode, settings: SqlParseSettings, query: &str) -> Vec<
             b'$' => {
                 if let Some(end) = skip_dollar_quote(query, i) {
                     i = end;
-                    TokenKind::Other
+                    TokenKind::Opaque
                 } else {
                     let end = ascii_digits_end(bytes, i + 1);
                     match parse_positive_parameter(&query[i + 1..end]) {
@@ -491,7 +544,7 @@ fn tokens(mode: CompatibleMode, settings: SqlParseSettings, query: &str) -> Vec<
                 let name_start = i + 1;
                 if bytes.get(name_start) == Some(&b'@') {
                     i = identifier_end(query, name_start + 1, mode).max(name_start + 1);
-                    TokenKind::Other
+                    TokenKind::Opaque
                 } else {
                     let end = identifier_end(query, name_start, mode);
                     i = end;
@@ -538,6 +591,10 @@ fn tokens(mode: CompatibleMode, settings: SqlParseSettings, query: &str) -> Vec<
                 i += 1;
                 TokenKind::Equals
             }
+            b'.' if mode == CompatibleMode::SqlServer => {
+                i += 1;
+                TokenKind::Dot
+            }
             _ => {
                 let ch = query[i..].chars().next().unwrap();
                 if ch == '_' || ch.is_alphanumeric() {
@@ -553,7 +610,8 @@ fn tokens(mode: CompatibleMode, settings: SqlParseSettings, query: &str) -> Vec<
             }
         };
         // SQL Server's assignment and DDL checks depend on token adjacency.
-        if matches!(kind, TokenKind::Other) && mode != CompatibleMode::SqlServer {
+        if matches!(kind, TokenKind::Other | TokenKind::Opaque) && mode != CompatibleMode::SqlServer
+        {
             continue;
         }
         tokens.push(Token {

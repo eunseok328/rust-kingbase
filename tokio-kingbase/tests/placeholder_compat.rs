@@ -268,6 +268,58 @@ fn sqlserver_preserves_local_variables_procedure_labels_and_system_variables() {
 }
 
 #[test]
+fn sqlserver_does_not_treat_exec_identifiers_as_procedure_calls() {
+    for expression in ["t.exec", "t. /* column */ execute", "exec", "1 AS exec"] {
+        let sql = format!("SELECT {expression} FROM t WHERE @id = id;");
+        assert_eq!(
+            rewrite(CompatibleMode::SqlServer, &sql),
+            format!("SELECT {expression} FROM t WHERE $1 = id;")
+        );
+    }
+}
+
+#[test]
+fn sqlserver_exec_ends_before_else_if_without_a_semicolon() {
+    let sql = "IF @cond = 1\n    EXEC dbo.my_proc @p = @v\nELSE IF @other = 1\n    SELECT 1";
+    assert_eq!(
+        rewrite_query(
+            CompatibleMode::SqlServer,
+            SqlParseSettings::default(),
+            sql,
+            &[Type::INT4; 3],
+        )
+        .unwrap(),
+        concat!(
+            "IF $1 = 1\n    BEGIN\n",
+            "DECLARE @__rust_kingbase_exec_1 \"pg_catalog\".\"int4\" = $2;\n",
+            "EXEC dbo.my_proc @p = @__rust_kingbase_exec_1\n\n; END\n",
+            "ELSE IF $3 = 1\n    SELECT 1",
+        )
+    );
+}
+
+#[test]
+fn sqlserver_execute_recognizes_quoted_targets_after_control_flow() {
+    let sql = "IF (@cond = 1) SELECT 1 ELSE EXECUTE [dbo].[my_proc] @p = @v\n\
+               WHILE @other = 1 SELECT 2";
+    assert_eq!(
+        rewrite_query(
+            CompatibleMode::SqlServer,
+            SqlParseSettings::default(),
+            sql,
+            &[Type::INT4; 3],
+        )
+        .unwrap(),
+        concat!(
+            "IF ($1 = 1) SELECT 1 ELSE BEGIN\n",
+            "DECLARE @__rust_kingbase_exec_1 \"pg_catalog\".\"int4\" = $2;\n",
+            "EXECUTE [dbo].[my_proc] @p = @__rust_kingbase_exec_1\n\n; END\n",
+            "WHILE $3 = 1 SELECT 2",
+        )
+    );
+}
+
+#[test]
 fn sqlserver_rewrites_parameters_in_comparisons() {
     for operator in ["!=", ">=", "<=", "<>", "!<", "!>"] {
         let sql = format!("SELECT @x {operator} 1;");
