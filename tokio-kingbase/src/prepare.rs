@@ -225,7 +225,12 @@ pub(crate) async fn get_type(client: &Arc<InnerClient>, oid: Oid) -> Result<Type
         Kind::Simple
     };
 
-    let type_ = Type::new(info.name, oid, kind, info.schema);
+    let type_ = match compatible_mode {
+        crate::client::CompatibleMode::Oracle => {
+            Type::new_oracle(info.name, oid, kind, info.schema)
+        }
+        _ => Type::new(info.name, oid, kind, info.schema),
+    };
     client.set_type(type_system, oid, &type_);
 
     Ok(type_)

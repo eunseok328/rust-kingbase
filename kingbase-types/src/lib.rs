@@ -356,11 +356,30 @@ impl fmt::Display for Type {
 impl Type {
     /// Creates a new `Type`.
     pub fn new(name: String, oid: Oid, kind: Kind, schema: String) -> Type {
+        Self::new_with_name_match(name, oid, kind, schema, NameMatch::Exact)
+    }
+
+    /// Creates a new `Type` using Oracle-compatible catalog name matching.
+    ///
+    /// An expected all-uppercase identifier can match its lowercase catalog
+    /// spelling. Mixed-case identifiers still match exactly.
+    pub fn new_oracle(name: String, oid: Oid, kind: Kind, schema: String) -> Type {
+        Self::new_with_name_match(name, oid, kind, schema, NameMatch::OracleFoldedUppercase)
+    }
+
+    fn new_with_name_match(
+        name: String,
+        oid: Oid,
+        kind: Kind,
+        schema: String,
+        name_match: NameMatch,
+    ) -> Type {
         Type(Inner::Other(Arc::new(Other {
             name,
             oid,
             kind,
             schema,
+            name_match,
         })))
     }
 
@@ -425,6 +444,14 @@ impl Type {
     pub fn name(&self) -> &str {
         self.0.name()
     }
+
+    /// Returns whether this type's catalog name matches an expected name.
+    pub fn matches_name(&self, expected: &str) -> bool {
+        match &self.0 {
+            Inner::Other(inner) => inner.name_match.matches(&inner.name, expected),
+            _ => self.name() == expected,
+        }
+    }
 }
 
 /// Represents the kind of a Kingbase type.
@@ -456,13 +483,32 @@ pub enum Kind {
 pub struct Field {
     name: String,
     type_: Type,
-    name_match: FieldNameMatch,
+    name_match: NameMatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum FieldNameMatch {
+enum NameMatch {
     Exact,
     OracleFoldedUppercase,
+}
+
+impl NameMatch {
+    fn matches(self, catalog: &str, expected: &str) -> bool {
+        if catalog == expected {
+            return true;
+        }
+
+        match self {
+            NameMatch::Exact => false,
+            NameMatch::OracleFoldedUppercase => {
+                expected.bytes().any(|b| b.is_ascii_uppercase())
+                    && expected
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    && catalog == expected.to_ascii_lowercase()
+            }
+        }
+    }
 }
 
 impl Field {
@@ -471,7 +517,7 @@ impl Field {
         Field {
             name,
             type_,
-            name_match: FieldNameMatch::Exact,
+            name_match: NameMatch::Exact,
         }
     }
 
@@ -485,7 +531,7 @@ impl Field {
         Field {
             name,
             type_,
-            name_match: FieldNameMatch::OracleFoldedUppercase,
+            name_match: NameMatch::OracleFoldedUppercase,
         }
     }
 
@@ -496,20 +542,7 @@ impl Field {
 
     /// Returns whether this field's catalog name matches an expected name.
     pub fn matches_name(&self, expected: &str) -> bool {
-        if self.name == expected {
-            return true;
-        }
-
-        match self.name_match {
-            FieldNameMatch::Exact => false,
-            FieldNameMatch::OracleFoldedUppercase => {
-                expected.bytes().any(|b| b.is_ascii_uppercase())
-                    && expected
-                        .bytes()
-                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                    && self.name == expected.to_ascii_lowercase()
-            }
-        }
+        self.name_match.matches(&self.name, expected)
     }
 
     /// Returns the type of the field.
