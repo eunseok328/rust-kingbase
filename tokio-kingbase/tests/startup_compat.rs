@@ -528,7 +528,7 @@ async fn sqlserver_resolves_a_colliding_dynamic_oid_from_pg_type() {
 async fn receive_typed_query(server: &mut DuplexStream, sql: &str, oids: &[u32]) {
     let body = receive(server, b'P').await;
     assert_eq!(parse_fields(&body), (sql.as_bytes(), oids.to_vec()));
-    for tag in [b'B', b'D', b'E', b'S'] {
+    for tag in *b"BDES" {
         receive(server, tag).await;
     }
 }
@@ -589,11 +589,11 @@ async fn check_large_typed_result(batch_size: usize) {
                 send_parameter_types(&mut server, &[]).await;
                 describe_rows(&mut server, &[(column, oid)], 0).await;
                 send(&mut server, b'Z', b"I").await;
-                for tag in [b'B', b'E', b'S'] {
+                for tag in *b"BES" {
                     receive(&mut server, tag).await;
                 }
                 send_catalog_type(&mut server, b"nvarchar", b"sys").await;
-                for tag in [b'B', b'E', b'S'] {
+                for tag in *b"BES" {
                     receive(&mut server, tag).await;
                 }
                 send(&mut server, b'2', &[]).await;
@@ -628,7 +628,7 @@ async fn check_large_typed_result(batch_size: usize) {
             if index == 0 {
                 prepare_type_catalog(&mut server).await;
                 eprintln!("catalog request read at {:?}", start.elapsed());
-                for tag in [b'B', b'E', b'S'] {
+                for tag in *b"BES" {
                     receive(&mut server, tag).await;
                 }
                 send_catalog_type(&mut server, b"nvarchar", b"sys").await;

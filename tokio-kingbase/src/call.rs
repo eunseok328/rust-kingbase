@@ -502,10 +502,7 @@ mod tests {
             SqlParseSettings::default(),
         )
         .unwrap();
-        for (types, modes) in [
-            ([int, int, int], [b'o', b'i', b'o']),
-            ([int, int, text], [b'o', b'i', b'i']),
-        ] {
+        for (types, modes) in [([int, int, int], *b"oio"), ([int, int, text], *b"oii")] {
             let mut oids = vec![0, int];
             let error = apply_parameter_directions(
                 &slots,
