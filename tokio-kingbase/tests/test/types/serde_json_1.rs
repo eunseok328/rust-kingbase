@@ -3,6 +3,7 @@ use serde_json_1::Value;
 use crate::types::test_type;
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_json_params() {
     test_type(
         "JSON",
@@ -22,6 +23,7 @@ async fn test_json_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_jsonb_params() {
     test_type(
         "JSONB",

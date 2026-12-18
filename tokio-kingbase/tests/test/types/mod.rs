@@ -49,7 +49,7 @@ where
     T: PartialEq + FromSqlOwned + ToSql + Sync,
     S: fmt::Display,
 {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     for (val, repr) in checks {
         let rows = client
@@ -69,6 +69,7 @@ where
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_bool_params() {
     test_type(
         "BOOL",
@@ -78,11 +79,13 @@ async fn test_bool_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_i8_params() {
     test_type("\"char\"", &[(Some('a' as i8), "'a'"), (None, "NULL")]).await;
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_name_params() {
     test_type(
         "NAME",
@@ -99,6 +102,7 @@ async fn test_name_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_i16_params() {
     test_type(
         "SMALLINT",
@@ -112,6 +116,7 @@ async fn test_i16_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_i32_params() {
     test_type(
         "INT",
@@ -125,6 +130,7 @@ async fn test_i32_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_oid_params() {
     test_type(
         "OID",
@@ -138,6 +144,7 @@ async fn test_oid_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_i64_params() {
     test_type(
         "BIGINT",
@@ -151,6 +158,7 @@ async fn test_i64_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_lsn_params() {
     test_type(
         "PG_LSN",
@@ -163,6 +171,7 @@ async fn test_lsn_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_f32_params() {
     test_type(
         "REAL",
@@ -177,6 +186,7 @@ async fn test_f32_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_f64_params() {
     test_type(
         "DOUBLE PRECISION",
@@ -191,6 +201,7 @@ async fn test_f64_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_varchar_params() {
     test_type(
         "VARCHAR",
@@ -207,6 +218,7 @@ async fn test_varchar_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_text_params() {
     test_type(
         "TEXT",
@@ -223,8 +235,9 @@ async fn test_text_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_borrowed_text() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     let stmt = client.prepare("SELECT 'foo'").await.unwrap();
     let rows = client.query(&stmt, &[]).await.unwrap();
@@ -233,8 +246,9 @@ async fn test_borrowed_text() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_bpchar_params() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -274,8 +288,9 @@ async fn test_bpchar_params() {
 }
 
 #[tokio::test]
-async fn test_citext_params() {
-    let client = connect("user=postgres").await;
+#[ignore = "requires KINGBASE_TEST_URL and citext"]
+async fn extension_citext_params() {
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -312,6 +327,7 @@ async fn test_citext_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_bytea_params() {
     test_type(
         "BYTEA",
@@ -324,8 +340,9 @@ async fn test_bytea_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_borrowed_bytea() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
     let stmt = client.prepare("SELECT 'foo'::BYTEA").await.unwrap();
     let rows = client.query(&stmt, &[]).await.unwrap();
     let s: &[u8] = rows[0].get(0);
@@ -341,7 +358,8 @@ macro_rules! make_map {
 }
 
 #[tokio::test]
-async fn test_hstore_params() {
+#[ignore = "requires KINGBASE_TEST_URL and hstore"]
+async fn extension_hstore_params() {
     test_type(
         "hstore",
         &[
@@ -362,6 +380,7 @@ async fn test_hstore_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_array_vec_params() {
     test_type(
         "integer[]",
@@ -377,6 +396,7 @@ async fn test_array_vec_params() {
 
 #[cfg(feature = "array-impls")]
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_array_array_params() {
     test_type("integer[]", &[(Some([1i32, 2i32]), "ARRAY[1,2]")]).await;
     test_type("text[]", &[(Some(["peter".to_string()]), "ARRAY['peter']")]).await;
@@ -392,7 +412,7 @@ async fn test_nan_param<T>(sql_type: &str)
 where
     T: PartialEq + ToSql + FromSqlOwned,
 {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     let stmt = client
         .prepare(&format!("SELECT 'NaN'::{sql_type}"))
@@ -404,29 +424,37 @@ where
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_f32_nan_param() {
     test_nan_param::<f32>("REAL").await;
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_f64_nan_param() {
     test_nan_param::<f64>("DOUBLE PRECISION").await;
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_pg_database_datname() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
     let stmt = client
-        .prepare("SELECT datname FROM pg_database")
+        .prepare("SELECT datname FROM pg_database WHERE datname = current_database()")
         .await
         .unwrap();
     let rows = client.query(&stmt, &[]).await.unwrap();
-    assert_eq!(rows[0].get::<_, &str>(0), "postgres");
+    let expected = client
+        .query_one("SELECT current_database()::text", &[])
+        .await
+        .unwrap();
+    assert_eq!(rows[0].get::<_, &str>(0), expected.get::<_, &str>(0));
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_slice() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -455,8 +483,9 @@ async fn test_slice() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_slice_wrong_type() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -479,8 +508,9 @@ async fn test_slice_wrong_type() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_slice_range() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     let stmt = client.prepare("SELECT $1::INT8RANGE").await.unwrap();
     let err = client.query(&stmt, &[&&[&1i64][..]]).await.err().unwrap();
@@ -491,6 +521,7 @@ async fn test_slice_range() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn domain() {
     #[derive(Debug, PartialEq)]
     struct SessionId(Vec<u8>);
@@ -526,7 +557,7 @@ async fn domain() {
         }
     }
 
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -552,8 +583,9 @@ async fn domain() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn composite() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -583,8 +615,9 @@ async fn composite() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn enum_() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute("CREATE TYPE pg_temp.mood AS ENUM ('sad', 'ok', 'happy')")
@@ -606,6 +639,7 @@ async fn enum_() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn system_time() {
     test_type(
         "TIMESTAMP",
@@ -629,6 +663,7 @@ async fn system_time() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn inet() {
     test_type(
         "INET",
@@ -660,7 +695,8 @@ async fn inet() {
 }
 
 #[tokio::test]
-async fn ltree() {
+#[ignore = "requires KINGBASE_TEST_URL and ltree"]
+async fn extension_ltree() {
     test_type(
         "ltree",
         &[(Some("b.c.d".to_owned()), "'b.c.d'"), (None, "NULL")],
@@ -669,7 +705,8 @@ async fn ltree() {
 }
 
 #[tokio::test]
-async fn ltree_any() {
+#[ignore = "requires KINGBASE_TEST_URL and ltree"]
+async fn extension_ltree_any() {
     test_type(
         "ltree[]",
         &[
@@ -686,7 +723,8 @@ async fn ltree_any() {
 }
 
 #[tokio::test]
-async fn lquery() {
+#[ignore = "requires KINGBASE_TEST_URL and ltree"]
+async fn extension_lquery() {
     test_type(
         "lquery",
         &[
@@ -700,7 +738,8 @@ async fn lquery() {
 }
 
 #[tokio::test]
-async fn lquery_any() {
+#[ignore = "requires KINGBASE_TEST_URL and ltree"]
+async fn extension_lquery_any() {
     test_type(
         "lquery[]",
         &[
@@ -717,7 +756,8 @@ async fn lquery_any() {
 }
 
 #[tokio::test]
-async fn ltxtquery() {
+#[ignore = "requires KINGBASE_TEST_URL and ltree"]
+async fn extension_ltxtquery() {
     test_type(
         "ltxtquery",
         &[
@@ -730,7 +770,8 @@ async fn ltxtquery() {
 }
 
 #[tokio::test]
-async fn ltxtquery_any() {
+#[ignore = "requires KINGBASE_TEST_URL and ltree"]
+async fn extension_ltxtquery_any() {
     test_type(
         "ltxtquery[]",
         &[
@@ -747,6 +788,7 @@ async fn ltxtquery_any() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn oidvector() {
     test_type(
         "oidvector",
@@ -758,6 +800,7 @@ async fn oidvector() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn int2vector() {
     test_type(
         "int2vector",

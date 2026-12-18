@@ -7,6 +7,7 @@ use crate::types::test_type;
 // https://github.com/time-rs/time/issues/226
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_primitive_date_time_params() {
     fn make_check(time: &str) -> (Option<PrimitiveDateTime>, &str) {
         (
@@ -27,6 +28,7 @@ async fn test_primitive_date_time_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_with_special_primitive_date_time_params() {
     fn make_check(time: &str) -> (Timestamp<PrimitiveDateTime>, &str) {
         (
@@ -48,6 +50,7 @@ async fn test_with_special_primitive_date_time_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_offset_date_time_params() {
     fn make_check(time: &str) -> (Option<OffsetDateTime>, &str) {
         (
@@ -68,6 +71,7 @@ async fn test_offset_date_time_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_with_special_offset_date_time_params() {
     fn make_check(time: &str) -> (Timestamp<OffsetDateTime>, &str) {
         (
@@ -89,6 +93,7 @@ async fn test_with_special_offset_date_time_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_date_params() {
     fn make_check(time: &str) -> (Option<time_02::Date>, &str) {
         (
@@ -109,6 +114,7 @@ async fn test_date_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_with_special_date_params() {
     fn make_check(date: &str) -> (Date<time_02::Date>, &str) {
         (
@@ -130,6 +136,7 @@ async fn test_with_special_date_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_time_params() {
     fn make_check(time: &str) -> (Option<time_02::Time>, &str) {
         (

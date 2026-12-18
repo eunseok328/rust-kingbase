@@ -140,7 +140,7 @@ mod rsa {
         }
     }
 
-    fn verify(stream: &mut std::net::TcpStream) {
+    fn verify(stream: &mut std::net::TcpStream) -> X509 {
         challenge(stream, b"E6301");
         let body = support::receive(stream, b'c');
         assert!(body[..4].iter().all(|b| *b > 0 && *b < 128));
@@ -152,6 +152,27 @@ mod rsa {
         let mut verifier = Verifier::new(MessageDigest::sha1(), &key).unwrap();
         verifier.update(b"E630").unwrap();
         assert!(verifier.verify(&body[12..12 + sig_len]).unwrap());
+        cert
+    }
+
+    #[tokio::test]
+    async fn reconnect_loads_updated_certificate_files() {
+        let paths = Credentials::new();
+        let updated = Credentials::new();
+        for credentials in [&paths, &updated] {
+            let expected = credentials.cert.to_der().unwrap();
+            paths.write("client.crt", &credentials.cert.to_pem().unwrap());
+            paths.write(
+                "client.key",
+                &credentials.key.private_key_to_pem_pkcs8().unwrap(),
+            );
+            let (port, task) = support::server(move |stream| {
+                assert_eq!(verify(stream).to_der().unwrap(), expected);
+                support::finish(stream);
+            });
+            connect_ok(&paths.config(port)).await;
+            task.join().unwrap();
+        }
     }
 
     async fn connect_ok(config: &Config) {
@@ -159,6 +180,95 @@ mod rsa {
         assert!(!client.is_closed());
         drop(client);
         drop(connection);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_private_key_read_keeps_the_handshake_runtime_responsive() {
+        use std::ffi::CString;
+        use std::fs::OpenOptions;
+        use std::io::Write as _;
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let credentials = Credentials::new();
+        let serve = || {
+            support::server(|stream| {
+                verify(stream);
+                support::finish(stream);
+            })
+        };
+        let (port, normal_server) = serve();
+        let start = Instant::now();
+        connect_ok(&credentials.config(port)).await;
+        let normal = start.elapsed();
+        normal_server.join().unwrap();
+
+        let pipe = credentials.dir.join("delayed-key");
+        let pipe_name = CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // The name is terminated and lives through mkfifo. The directory is private to the test.
+        assert_eq!(unsafe { libc::mkfifo(pipe_name.as_ptr(), 0o600) }, 0);
+        let key = credentials.key.private_key_to_pem_pkcs8().unwrap();
+        let (reader_opened, wait_for_reader) = futures_channel::oneshot::channel();
+        let (timer_done, wait_for_timer) = mpsc::channel();
+        let key_pipe = pipe.clone();
+        let feeder = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut writer = loop {
+                match OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&key_pipe)
+                {
+                    Ok(writer) => break writer,
+                    Err(error)
+                        if error.raw_os_error() == Some(libc::ENXIO)
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => {
+                        panic!("the certificate handshake did not open the private key: {error}")
+                    }
+                }
+            };
+            reader_opened.send(()).unwrap();
+            // Even on regression, release the file reader so the test can fail without hanging.
+            let timer_ran_while_blocked =
+                wait_for_timer.recv_timeout(Duration::from_secs(3)).is_ok();
+            writer.write_all(&key).unwrap();
+            timer_ran_while_blocked
+        });
+
+        let (port, delayed_server) = serve();
+        let mut config = credentials.config(port);
+        config.kingbase_client_key(pipe);
+        let start = Instant::now();
+        let timer = async {
+            wait_for_reader.await.unwrap();
+            let mut ticker = tokio::time::interval(Duration::from_millis(10));
+            let mut previous = ticker.tick().await;
+            let mut max_gap = Duration::ZERO;
+            for _ in 0..20 {
+                ticker.tick().await;
+                let now = tokio::time::Instant::now();
+                max_gap = max_gap.max(now - previous);
+                previous = now;
+            }
+            let _ = timer_done.send(());
+            max_gap
+        };
+        let ((), max_gap) = tokio::join!(connect_ok(&config), timer);
+        let delayed = start.elapsed();
+        delayed_server.join().unwrap();
+        assert!(
+            feeder.join().unwrap(),
+            "runtime timer did not complete before the delayed key was released"
+        );
+        eprintln!(
+            "certificate login normal {normal:?}, delayed {delayed:?}, longest timer gap {max_gap:?}"
+        );
     }
 
     #[tokio::test]
@@ -237,6 +347,52 @@ mod rsa {
     }
 
     #[tokio::test]
+    async fn rsa_proof_accepts_pem_headers_and_pkcs12_without_a_required_suffix() {
+        let credentials = Credentials::new();
+        let bundle = Pkcs12::builder()
+            .name("test")
+            .pkey(&credentials.key)
+            .cert(&credentials.cert)
+            .build2("bundle pin")
+            .unwrap()
+            .to_der()
+            .unwrap();
+
+        for prefix in [
+            b"\nBag Attributes\n    friendlyName: test\n".as_slice(),
+            b"\xef\xbb\xbf",
+        ] {
+            let mut cert = prefix.to_vec();
+            let mut key = prefix.to_vec();
+            cert.extend_from_slice(&credentials.cert.to_pem().unwrap());
+            key.extend_from_slice(&credentials.key.private_key_to_pem_pkcs8().unwrap());
+            let (port, task) = support::server(|stream| {
+                verify(stream);
+                support::finish(stream);
+            });
+            let mut config = super::config(port);
+            config
+                .kingbase_client_cert(credentials.write("prefixed.crt", &cert))
+                .kingbase_client_key(credentials.write("prefixed.key", &key));
+            connect_ok(&config).await;
+            task.join().unwrap();
+        }
+
+        for name in ["bundle", "bundle.pkcs12", "bundle.pfx"] {
+            let (port, task) = support::server(|stream| {
+                verify(stream);
+                support::finish(stream);
+            });
+            let mut config = super::config(port);
+            config
+                .kingbase_client_key(credentials.write(name, &bundle))
+                .kingbase_client_key_password("bundle pin");
+            connect_ok(&config).await;
+            task.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn invalid_credentials_and_algorithms_are_rejected_without_sending_proof() {
         let credentials = Credentials::new();
         let other = Credentials::new();
@@ -249,6 +405,7 @@ mod rsa {
         );
         for case in [
             "missing",
+            "read-error",
             "mismatch",
             "missing-pin",
             "wrong-pin",
@@ -268,6 +425,9 @@ mod rsa {
             let mut config = credentials.config(port);
             match case {
                 "missing" => config = super::config(port),
+                "read-error" => {
+                    config.kingbase_client_key(credentials.dir.join("missing.key"));
+                }
                 "mismatch" => {
                     config.kingbase_client_key(other.dir.join("client.key"));
                 }
@@ -304,6 +464,32 @@ mod rsa {
                 .unwrap()
                 .to_string()
                 .contains("repeated")
+        );
+        task.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn certificate_request_after_password_closes_without_proof() {
+        let credentials = Credentials::new();
+        let (port, task) = support::server(|stream| {
+            support::request(stream, 3);
+            assert_eq!(support::receive(stream, b'p'), b"secret\0");
+            challenge(stream, b"E6301");
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        });
+        let error = credentials
+            .config(port)
+            .password("secret")
+            .connect(NoTls)
+            .await
+            .err()
+            .expect("a certificate request after password authentication must be rejected");
+        assert_eq!(error.to_string(), "authentication error");
+        assert!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .to_string()
+                .contains("unexpected Kingbase certificate request while awaiting authentication completion")
         );
         task.join().unwrap();
     }

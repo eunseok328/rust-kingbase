@@ -5,8 +5,9 @@ use tokio_kingbase::binary_copy::{BinaryCopyInWriter, BinaryCopyOutStream};
 use tokio_kingbase::types::Type;
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn write_basic() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute("CREATE TEMPORARY TABLE foo (id INT, bar TEXT)")
@@ -38,8 +39,9 @@ async fn write_basic() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn write_many_rows() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute("CREATE TEMPORARY TABLE foo (id INT, bar TEXT)")
@@ -73,8 +75,9 @@ async fn write_many_rows() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn write_big_rows() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute("CREATE TEMPORARY TABLE foo (id INT, bar BYTEA)")
@@ -108,8 +111,9 @@ async fn write_big_rows() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn read_basic() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -138,8 +142,9 @@ async fn read_basic() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn read_many_rows() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -167,8 +172,9 @@ async fn read_many_rows() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn read_big_rows() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute("CREATE TEMPORARY TABLE foo (id INT, bar BYTEA)")

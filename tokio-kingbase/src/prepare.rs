@@ -1,8 +1,9 @@
-use crate::client::InnerClient;
+use crate::client::{InnerClient, Responses};
 use crate::codec::FrontendMessage;
 use crate::connection::RequestMessages;
 use crate::error::SqlState;
-use crate::types::{Field, Kind, Oid, Type};
+use crate::statement::PendingStatement;
+use crate::types::{Field, Kind, Oid, Type, TypeSystem};
 use crate::{Column, Error, Statement};
 use crate::{query, slice_iter};
 use bytes::Bytes;
@@ -73,18 +74,37 @@ pub async fn prepare(
     query: &str,
     types: &[Type],
 ) -> Result<Statement, Error> {
+    prepare_with_directions(client, query, types, None).await
+}
+
+pub(crate) async fn prepare_with_directions(
+    client: &Arc<InnerClient>,
+    query: &str,
+    types: &[Type],
+    directions: Option<&[crate::CallParameterDirection]>,
+) -> Result<Statement, Error> {
+    let order = client.request_order().await;
     let query = crate::sql_compat::rewrite_query(
         client.compatible_mode(),
         client.sql_parse_settings(),
         query,
         types,
     )
-    .map_err(Error::encode)?;
-    let mut param_oids = types.iter().map(Type::oid).collect();
-    if let Some((name, slots)) = crate::call::positional_call(client, &query) {
-        crate::call::parameter_oids(client, name, slots, &mut param_oids).await?;
+    .map_err(Error::sql_rewrite)?;
+    let mut param_oids = types.iter().map(Type::oid).collect::<Vec<_>>();
+    if let Some(directions) = directions {
+        crate::call::encode_explicit_directions(
+            client.compatible_mode(),
+            directions,
+            &mut param_oids,
+        )?;
+    } else if let Some(call) = crate::call::positional_call(client, &query) {
+        crate::call::parameter_oids(client, call.name, call.slots, call.package, &mut param_oids)
+            .await?;
     }
-    prepare_raw(client, &query, &param_oids).await
+    let (statement, responses) = start_prepare(client, &query, &param_oids)?;
+    drop(order);
+    finish_prepare(client, statement, responses).await
 }
 
 pub(crate) async fn prepare_raw(
@@ -92,10 +112,26 @@ pub(crate) async fn prepare_raw(
     query: &str,
     param_oids: &[Oid],
 ) -> Result<Statement, Error> {
+    let (statement, responses) = start_prepare(client, query, param_oids)?;
+    finish_prepare(client, statement, responses).await
+}
+
+fn start_prepare(
+    client: &Arc<InnerClient>,
+    query: &str,
+    param_oids: &[Oid],
+) -> Result<(PendingStatement, Responses), Error> {
     let name = format!("s{}", NEXT_ID.fetch_add(1, Ordering::SeqCst));
     let buf = encode(client, &name, query, param_oids)?;
-    let mut responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+    let responses = client.send_unordered(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+    Ok((PendingStatement::new(client, name), responses))
+}
 
+async fn finish_prepare(
+    client: &Arc<InnerClient>,
+    statement: PendingStatement,
+    mut responses: Responses,
+) -> Result<Statement, Error> {
     match responses.next().await? {
         Message::ParseComplete => {}
         _ => return Err(Error::unexpected_message()),
@@ -135,7 +171,7 @@ pub(crate) async fn prepare_raw(
         }
     }
 
-    Ok(Statement::new(client, name, parameters, columns))
+    Ok(statement.finish(parameters, columns))
 }
 
 fn prepare_rec<'a>(
@@ -143,7 +179,10 @@ fn prepare_rec<'a>(
     query: &'a str,
     types: &'a [Type],
 ) -> Pin<Box<dyn Future<Output = Result<Statement, Error>> + 'a + Send>> {
-    Box::pin(prepare(client, query, types))
+    Box::pin(async move {
+        let oids = types.iter().map(Type::oid).collect::<Vec<_>>();
+        prepare_raw(client, query, &oids).await
+    })
 }
 
 fn encode(
@@ -177,20 +216,32 @@ pub(crate) async fn get_type(client: &Arc<InnerClient>, oid: Oid) -> Result<Type
     // PostgreSQL catalog type in another type system (for example SQL Server
     // nchar/money). Resolve the active mode's extension first; shared types
     // fall back to the PostgreSQL table within from_oid_in.
-    if let Some(type_) = Type::from_oid_in(type_system, oid) {
-        if type_.type_system() == Some(type_system) && type_system != crate::types::TypeSystem::Pg {
-            let info = load_type_info(client, oid)
-                .await?
-                .ok_or_else(|| type_catalog_error(&type_, "OID is absent from pg_type"))?;
-            validate_extension_type(&type_, &info)?;
-            client.set_type(type_system, oid, &type_);
+    let info = if let Some(type_) = Type::from_oid_in(type_system, oid) {
+        if type_.type_system() != Some(type_system) || type_system == TypeSystem::Pg {
+            return Ok(type_);
         }
-        return Ok(type_);
-    }
-
-    let info = match load_type_info(client, oid).await? {
-        Some(info) => info,
-        None => return Err(Error::unexpected_message()),
+        let info = load_type_info(client, oid)
+            .await?
+            .ok_or_else(|| type_catalog_error(&type_, "OID is absent from pg_type"))?;
+        match validate_extension_type(&type_, &info) {
+            Ok(()) => {
+                client.set_type(type_system, oid, &type_);
+                return Ok(type_);
+            }
+            // SQL Server overlay entries in this range use installation-specific
+            // OIDs. A catalog mismatch can mean the same OID belongs to another type.
+            Err(error) if type_system == TypeSystem::SqlServer && oid >= 12_000 => {
+                debug!(
+                    "resolving SQL Server OID {oid} from pg_type after overlay mismatch: {error:?}"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+        info
+    } else {
+        load_type_info(client, oid)
+            .await?
+            .ok_or_else(Error::unexpected_message)?
     };
 
     let compatible_mode = client.compatible_mode();
@@ -238,7 +289,7 @@ pub(crate) async fn get_type(client: &Arc<InnerClient>, oid: Oid) -> Result<Type
 
 async fn load_type_info(client: &Arc<InnerClient>, oid: Oid) -> Result<Option<TypeInfo>, Error> {
     let stmt = typeinfo_statement(client).await?;
-    let mut rows = pin!(query::query(client, stmt, slice_iter(&[&oid])).await?);
+    let mut rows = pin!(query::catalog_query(client, stmt, slice_iter(&[&oid])).await?);
     let Some(row) = rows.try_next().await? else {
         return Ok(None);
     };
@@ -347,7 +398,7 @@ async fn typeinfo_statement(client: &Arc<InnerClient>) -> Result<Statement, Erro
 async fn get_enum_variants(client: &Arc<InnerClient>, oid: Oid) -> Result<Vec<String>, Error> {
     let stmt = typeinfo_enum_statement(client).await?;
 
-    query::query(client, stmt, slice_iter(&[&oid]))
+    query::catalog_query(client, stmt, slice_iter(&[&oid]))
         .await?
         .and_then(|row| async move { row.try_get(0) })
         .try_collect()
@@ -374,7 +425,7 @@ async fn typeinfo_enum_statement(client: &Arc<InnerClient>) -> Result<Statement,
 async fn get_composite_fields(client: &Arc<InnerClient>, oid: Oid) -> Result<Vec<Field>, Error> {
     let stmt = typeinfo_composite_statement(client).await?;
 
-    let rows = query::query(client, stmt, slice_iter(&[&oid]))
+    let rows = query::catalog_query(client, stmt, slice_iter(&[&oid]))
         .await?
         .try_collect::<Vec<_>>()
         .await?;

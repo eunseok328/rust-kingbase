@@ -7,8 +7,8 @@ use crate::tls::MakeTlsConnect;
 use crate::tls::TlsConnect;
 use crate::types::{BorrowToSql, ToSql, Type, kingbase::RefCursor};
 use crate::{
-    CancelToken, Client, CopyInSink, Error, Portal, Row, SimpleQueryMessage, Statement,
-    ToStatement, bind, query, slice_iter,
+    CallParameterDirection, CancelToken, Client, CopyInSink, Error, Portal, Row,
+    SimpleQueryMessage, Statement, ToStatement, bind, query, slice_iter,
 };
 use bytes::Buf;
 use futures_util::TryStreamExt;
@@ -89,6 +89,18 @@ impl<'a> Transaction<'a> {
         self.client.prepare_typed(query, parameter_types).await
     }
 
+    /// Like [`Client::prepare_typed_with_directions`].
+    pub async fn prepare_typed_with_directions(
+        &self,
+        query: &str,
+        types: &[Type],
+        directions: &[CallParameterDirection],
+    ) -> Result<Statement, Error> {
+        self.client
+            .prepare_typed_with_directions(query, types, directions)
+            .await
+    }
+
     /// Like `Client::query`.
     pub async fn query<T>(
         &self,
@@ -143,6 +155,18 @@ impl<'a> Transaction<'a> {
         params: &[(&(dyn ToSql + Sync), Type)],
     ) -> Result<Vec<Row>, Error> {
         self.client.query_typed(statement, params).await
+    }
+
+    /// Like [`Client::query_typed_with_directions`].
+    pub async fn query_typed_with_directions(
+        &self,
+        query: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+        directions: &[CallParameterDirection],
+    ) -> Result<Vec<Row>, Error> {
+        self.client
+            .query_typed_with_directions(query, params, directions)
+            .await
     }
 
     /// Like `Client::query_typed_one`.

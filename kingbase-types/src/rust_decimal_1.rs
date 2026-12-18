@@ -2,6 +2,7 @@ use bytes::{Buf, BufMut, BytesMut};
 use rust_decimal_1::Decimal;
 use std::error::Error;
 
+use crate::kingbase::{SqlServerMoney, accepts_sqlserver_money};
 use crate::{FromSql, IsNull, ToSql, Type};
 
 const SIGN_POS: u16 = 0x0000;
@@ -12,7 +13,11 @@ const SIGN_NINF: u16 = 0xF000;
 const MAX_DSCALE: i16 = 0x3FFF;
 
 impl<'a> FromSql<'a> for Decimal {
-    fn from_sql(_: &Type, raw: &[u8]) -> Result<Decimal, Box<dyn Error + Sync + Send>> {
+    fn from_sql(ty: &Type, raw: &[u8]) -> Result<Decimal, Box<dyn Error + Sync + Send>> {
+        if accepts_sqlserver_money(ty) {
+            let scaled = SqlServerMoney::from_sql(ty, raw)?.scaled_value();
+            return Ok(Decimal::new(scaled, SqlServerMoney::SCALE_DIGITS as u32));
+        }
         let text = numeric_to_string(raw)?;
         Decimal::from_str_exact(&text)
             .or_else(|error| {
@@ -29,16 +34,37 @@ impl<'a> FromSql<'a> for Decimal {
             })
     }
 
-    accepts!(NUMERIC, SQLSERVER_SYS_NUMERIC);
+    accepts!(
+        NUMERIC,
+        SQLSERVER_SYS_NUMERIC,
+        SQLSERVER_SYS_MONEY,
+        SQLSERVER_SMALLMONEY
+    );
 }
 
 impl ToSql for Decimal {
-    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        if accepts_sqlserver_money(ty) {
+            return SqlServerMoney::from_decimal(
+                &self.mantissa().to_string(),
+                i64::from(self.scale()),
+            )?
+            .to_sql(ty, out);
+        }
         Numeric::from_decimal(self)?.write(out)?;
         Ok(IsNull::No)
     }
 
-    accepts!(NUMERIC, SQLSERVER_SYS_NUMERIC);
+    accepts!(
+        NUMERIC,
+        SQLSERVER_SYS_NUMERIC,
+        SQLSERVER_SYS_MONEY,
+        SQLSERVER_SMALLMONEY
+    );
     to_sql_checked!();
 }
 

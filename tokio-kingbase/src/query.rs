@@ -3,18 +3,20 @@ use crate::codec::FrontendMessage;
 use crate::connection::RequestMessages;
 use crate::prepare::get_type;
 use crate::types::{BorrowToSql, IsNull};
-use crate::{Column, Error, Portal, Row, Statement};
+use crate::{CallParameterDirection, Column, Error, Portal, Row, Statement};
 use bytes::{Bytes, BytesMut};
 use fallible_iterator::FallibleIterator;
 use futures_util::Stream;
-use kingbase_protocol::message::backend::{CommandCompleteBody, Message};
+use futures_util::future::{Either, select};
+use kingbase_protocol::message::backend::{CommandCompleteBody, Message, RowDescriptionBody};
 use kingbase_protocol::message::frontend;
 use kingbase_types::Type;
 use log::{Level, debug, log_enabled};
 use pin_project_lite::pin_project;
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fmt;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
@@ -41,6 +43,33 @@ where
     I: IntoIterator<Item = P>,
     I::IntoIter: ExactSizeIterator,
 {
+    query_impl(client, statement, params, true).await
+}
+
+pub(crate) async fn catalog_query<P, I>(
+    client: &InnerClient,
+    statement: Statement,
+    params: I,
+) -> Result<RowStream, Error>
+where
+    P: BorrowToSql,
+    I: IntoIterator<Item = P>,
+    I::IntoIter: ExactSizeIterator,
+{
+    query_impl(client, statement, params, false).await
+}
+
+async fn query_impl<P, I>(
+    client: &InnerClient,
+    statement: Statement,
+    params: I,
+    ordered: bool,
+) -> Result<RowStream, Error>
+where
+    P: BorrowToSql,
+    I: IntoIterator<Item = P>,
+    I::IntoIter: ExactSizeIterator,
+{
     let buf = if log_enabled!(Level::Debug) {
         let params = params.into_iter().collect::<Vec<_>>();
         debug!(
@@ -52,10 +81,11 @@ where
     } else {
         encode(client, &statement, params)?
     };
-    let responses = start(client, buf).await?;
+    let responses = start(client, buf, ordered).await?;
     Ok(RowStream {
         statement,
         responses,
+        prefetched: VecDeque::new(),
         rows_affected: None,
     })
 }
@@ -69,8 +99,20 @@ where
     P: BorrowToSql,
     I: IntoIterator<Item = (P, Type)>,
 {
-    let buf = encode_typed(client, query, params).await?;
-    let mut responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+    query_typed_with_directions(client, query, params, None).await
+}
+
+pub(crate) async fn query_typed_with_directions<P, I>(
+    client: &Arc<InnerClient>,
+    query: &str,
+    params: I,
+    directions: Option<&[CallParameterDirection]>,
+) -> Result<RowStream, Error>
+where
+    P: BorrowToSql,
+    I: IntoIterator<Item = (P, Type)>,
+{
+    let mut responses = send_typed(client, query, params, directions).await?;
 
     loop {
         match responses.next().await? {
@@ -79,32 +121,67 @@ where
                 return Ok(RowStream {
                     statement: Statement::unnamed(vec![], vec![]),
                     responses,
+                    prefetched: VecDeque::new(),
                     rows_affected: None,
                 });
             }
             Message::RowDescription(row_description) => {
-                let mut columns: Vec<Column> = vec![];
-                let mut it = row_description.fields();
-                while let Some(field) = it.next().map_err(Error::parse)? {
-                    let type_ = get_type(client, field.type_oid()).await?;
-                    let column = Column {
-                        name: field.name().to_string(),
-                        table_oid: Some(field.table_oid()).filter(|n| *n != 0),
-                        column_id: Some(field.column_id()).filter(|n| *n != 0),
-                        type_modifier: field.type_modifier(),
-                        r#type: type_,
-                    };
-                    columns.push(column);
-                }
+                let mut prefetched = VecDeque::new();
+                let columns = {
+                    // A cold type lookup is queued behind this query on the same connection.
+                    // Keep draining its rows while the lookup waits for the connection.
+                    let resolve = pin!(resolve_columns(client, row_description));
+                    let drain = pin!(prefetch_rows(&mut responses, &mut prefetched));
+                    match select(resolve, drain).await {
+                        Either::Left((columns, _)) => columns?,
+                        Either::Right((done, resolve)) => {
+                            done?;
+                            resolve.await?
+                        }
+                    }
+                };
                 return Ok(RowStream {
                     statement: Statement::unnamed(vec![], columns),
                     responses,
+                    prefetched,
                     rows_affected: None,
                 });
             }
             _ => return Err(Error::unexpected_message()),
         }
     }
+}
+
+async fn prefetch_rows(
+    responses: &mut Responses,
+    prefetched: &mut VecDeque<Message>,
+) -> Result<(), Error> {
+    loop {
+        let message = responses.next().await?;
+        let done = matches!(message, Message::ReadyForQuery(_));
+        prefetched.push_back(message);
+        if done {
+            return Ok(());
+        }
+    }
+}
+
+async fn resolve_columns(
+    client: &Arc<InnerClient>,
+    description: RowDescriptionBody,
+) -> Result<Vec<Column>, Error> {
+    let mut columns = Vec::new();
+    let mut fields = description.fields();
+    while let Some(field) = fields.next().map_err(Error::parse)? {
+        columns.push(Column {
+            name: field.name().to_string(),
+            table_oid: Some(field.table_oid()).filter(|n| *n != 0),
+            column_id: Some(field.column_id()).filter(|n| *n != 0),
+            type_modifier: field.type_modifier(),
+            r#type: get_type(client, field.type_oid()).await?,
+        });
+    }
+    Ok(columns)
 }
 
 pub async fn execute_typed<P, I>(
@@ -116,8 +193,7 @@ where
     P: BorrowToSql,
     I: IntoIterator<Item = (P, Type)>,
 {
-    let buf = encode_typed(client, query, params).await?;
-    let mut responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+    let mut responses = send_typed(client, query, params, None).await?;
 
     let mut rows = 0;
 
@@ -145,38 +221,53 @@ where
     }
 }
 
-async fn encode_typed<P, I>(
+async fn send_typed<P, I>(
     client: &Arc<InnerClient>,
     query: &str,
     params: I,
-) -> Result<Bytes, Error>
+    directions: Option<&[CallParameterDirection]>,
+) -> Result<Responses, Error>
 where
     P: BorrowToSql,
     I: IntoIterator<Item = (P, Type)>,
 {
-    let (query, name, slots, mut param_oids, bind_and_execute) = {
+    let _order = client.request_order().await;
+    let (query, call, mut param_oids, bind_and_execute) = {
         let params = params.into_iter().collect::<Vec<_>>();
-        let param_oids = params.iter().map(|(_, t)| t.oid()).collect::<Vec<_>>();
+        let mut param_oids = params.iter().map(|(_, t)| t.oid()).collect::<Vec<_>>();
         let query = rewrite_typed_query(client, query, &params)?;
-        let Some((name, slots)) = crate::call::positional_call(client, &query) else {
-            return client.with_buf(|buf| {
+        let call = if let Some(directions) = directions {
+            crate::call::encode_explicit_directions(
+                client.compatible_mode(),
+                directions,
+                &mut param_oids,
+            )?;
+            None
+        } else {
+            crate::call::positional_call(client, &query)
+                .map(|call| (call.name.to_owned(), call.slots, call.package))
+        };
+        let Some(call) = call else {
+            let buf = client.with_buf(|buf| {
                 frontend::parse("", &query, param_oids, buf).map_err(Error::parse)?;
                 encode_typed_execution(params, buf)?;
-                Ok(buf.split().freeze())
-            });
+                Ok::<_, Error>(buf.split().freeze())
+            })?;
+            return client.send_unordered(RequestMessages::Single(FrontendMessage::Raw(buf)));
         };
-        let name = name.to_owned();
         // Serialize the user values before awaiting the catalog lookup.
         let mut buf = BytesMut::new();
         encode_typed_execution(params, &mut buf)?;
-        (query, name, slots, param_oids, buf)
+        (query, call, param_oids, buf)
     };
-    crate::call::parameter_oids(client, &name, slots, &mut param_oids).await?;
-    client.with_buf(|buf| {
+    let (name, slots, package) = call;
+    crate::call::parameter_oids(client, &name, slots, package, &mut param_oids).await?;
+    let buf = client.with_buf(|buf| {
         frontend::parse("", &query, param_oids, buf).map_err(Error::parse)?;
         buf.extend_from_slice(&bind_and_execute);
-        Ok(buf.split().freeze())
-    })
+        Ok::<_, Error>(buf.split().freeze())
+    })?;
+    client.send_unordered(RequestMessages::Single(FrontendMessage::Raw(buf)))
 }
 
 fn encode_typed_execution<P: BorrowToSql>(
@@ -207,7 +298,7 @@ fn rewrite_typed_query<'a, P>(
         Vec::new()
     };
     crate::sql_compat::rewrite_query(mode, client.sql_parse_settings(), query, &types)
-        .map_err(Error::encode)
+        .map_err(Error::sql_rewrite)
 }
 
 pub async fn query_portal(
@@ -221,11 +312,14 @@ pub async fn query_portal(
         Ok(buf.split().freeze())
     })?;
 
-    let responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+    let responses = client
+        .send(RequestMessages::Single(FrontendMessage::Raw(buf)))
+        .await?;
 
     Ok(RowStream {
         statement: portal.statement().clone(),
         responses,
+        prefetched: VecDeque::new(),
         rows_affected: None,
     })
 }
@@ -264,7 +358,7 @@ where
     } else {
         encode(client, &statement, params)?
     };
-    let mut responses = start(client, buf).await?;
+    let mut responses = start(client, buf, true).await?;
 
     let mut rows = 0;
     loop {
@@ -280,8 +374,13 @@ where
     }
 }
 
-async fn start(client: &InnerClient, buf: Bytes) -> Result<Responses, Error> {
-    let mut responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+async fn start(client: &InnerClient, buf: Bytes, ordered: bool) -> Result<Responses, Error> {
+    let request = RequestMessages::Single(FrontendMessage::Raw(buf));
+    let mut responses = if ordered {
+        client.send(request).await?
+    } else {
+        client.send_unordered(request)?
+    };
 
     match responses.next().await? {
         Message::BindComplete => {}
@@ -375,6 +474,7 @@ pin_project! {
     pub struct RowStream {
         statement: Statement,
         responses: Responses,
+        prefetched: VecDeque<Message>,
         rows_affected: Option<u64>,
     }
 }
@@ -385,7 +485,11 @@ impl Stream for RowStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.project();
         loop {
-            match ready!(this.responses.poll_next(cx)?) {
+            let message = match this.prefetched.pop_front() {
+                Some(message) => message,
+                None => ready!(this.responses.poll_next(cx)?),
+            };
+            match message {
                 Message::DataRow(body) => {
                     return Poll::Ready(Some(Ok(Row::new(this.statement.clone(), body)?)));
                 }
@@ -411,7 +515,9 @@ impl RowStream {
 
 pub async fn sync(client: &InnerClient) -> Result<(), Error> {
     let buf = Bytes::from_static(b"S\0\0\0\x04");
-    let mut responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+    let mut responses = client
+        .send(RequestMessages::Single(FrontendMessage::Raw(buf)))
+        .await?;
 
     match responses.next().await? {
         Message::ReadyForQuery(_) => Ok(()),

@@ -839,12 +839,13 @@ fn accepts_bytes(ty: &Type) -> bool {
             | Type::SQLSERVER_BINARY
             | Type::SQLSERVER_VARBINARY
             | Type::SQLSERVER_IMAGE
+            | Type::SQLSERVER_ROWVERSION
     ) || (ty.schema() == "sys" && ty.name() == "raw" && matches!(ty.kind(), Kind::Simple))
 }
 
 impl<'a> FromSql<'a> for Vec<u8> {
-    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Vec<u8>, Box<dyn Error + Sync + Send>> {
-        Ok(types::bytea_from_sql(raw).to_owned())
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Vec<u8>, Box<dyn Error + Sync + Send>> {
+        <&[u8] as FromSql>::from_sql(ty, raw).map(<[u8]>::to_vec)
     }
 
     fn accepts(ty: &Type) -> bool {
@@ -853,7 +854,10 @@ impl<'a> FromSql<'a> for Vec<u8> {
 }
 
 impl<'a> FromSql<'a> for &'a [u8] {
-    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<&'a [u8], Box<dyn Error + Sync + Send>> {
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<&'a [u8], Box<dyn Error + Sync + Send>> {
+        if *ty == Type::SQLSERVER_ROWVERSION && raw.len() != 8 {
+            return Err("SQL Server ROWVERSION requires exactly 8 bytes".into());
+        }
         Ok(types::bytea_from_sql(raw))
     }
 
@@ -950,9 +954,19 @@ macro_rules! simple_from {
     }
 }
 
-simple_from!(bool, bool_from_sql, BOOL, SQLSERVER_SYS_BIT);
+simple_from!(bool, bool_from_sql, BOOL, SQLSERVER_SYS_BIT, MYSQL_TINYINT);
 simple_from!(i8, char_from_sql, CHAR, MYSQL_TINYINT, ORACLE_TINYINT);
 simple_from!(i16, int2_from_sql, INT2, SQLSERVER_SMALLINT);
+
+impl<'a> FromSql<'a> for u16 {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<u16, Box<dyn Error + Sync + Send>> {
+        Ok(u16::try_from(types::int4_from_sql(raw)?)?)
+    }
+
+    // Kingbase may report an integer domain's base type in RowDescription.
+    accepts!(MYSQL_UNSIGNED_SMALLINT, INT4);
+}
+
 impl<'a> FromSql<'a> for i32 {
     fn from_sql(_: &Type, raw: &'a [u8]) -> Result<i32, Box<dyn Error + Sync + Send>> {
         types::int4_from_sql(raw)
@@ -1009,7 +1023,15 @@ where
 
 impl<'a> FromSql<'a> for SystemTime {
     fn from_sql(_: &Type, raw: &'a [u8]) -> Result<SystemTime, Box<dyn Error + Sync + Send>> {
+        const OUT_OF_RANGE: &str = "timestamp is outside the range of SystemTime on this platform";
         let time = types::timestamp_from_sql(raw)?;
+
+        // 1601-01-01 in microseconds relative to the database epoch (2000-01-01).
+        // Older Windows Rust releases allowed checked subtraction before the FILETIME epoch.
+        #[cfg(windows)]
+        if time < -12_591_158_400_000_000 {
+            return Err(OUT_OF_RANGE.into());
+        }
         let epoch = UNIX_EPOCH + Duration::from_secs(TIME_SEC_CONVERSION);
 
         let negative = time < 0;
@@ -1019,13 +1041,12 @@ impl<'a> FromSql<'a> for SystemTime {
         let nsec = (time % USEC_PER_SEC) * NSEC_PER_USEC;
         let offset = Duration::new(secs, nsec as u32);
 
-        let time = if negative {
-            epoch - offset
+        if negative {
+            epoch.checked_sub(offset)
         } else {
-            epoch + offset
-        };
-
-        Ok(time)
+            epoch.checked_add(offset)
+        }
+        .ok_or_else(|| OUT_OF_RANGE.into())
     }
 
     accepts!(
@@ -1267,7 +1288,10 @@ impl<T: ToSql> ToSql for &[T] {
 }
 
 impl ToSql for &[u8] {
-    fn to_sql(&self, _: &Type, w: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+    fn to_sql(&self, ty: &Type, w: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        if *ty == Type::SQLSERVER_ROWVERSION && self.len() != 8 {
+            return Err("SQL Server ROWVERSION requires exactly 8 bytes".into());
+        }
         types::bytea_to_sql(self, w);
         Ok(IsNull::No)
     }
@@ -1281,9 +1305,8 @@ impl ToSql for &[u8] {
 
 #[cfg(feature = "array-impls")]
 impl<const N: usize> ToSql for [u8; N] {
-    fn to_sql(&self, _: &Type, w: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
-        types::bytea_to_sql(&self[..], w);
-        Ok(IsNull::No)
+    fn to_sql(&self, ty: &Type, w: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        <&[u8] as ToSql>::to_sql(&&self[..], ty, w)
     }
 
     fn accepts(ty: &Type) -> bool {
@@ -1368,6 +1391,9 @@ impl ToSql for Vec<u8> {
 
 impl ToSql for &str {
     fn to_sql(&self, ty: &Type, w: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        if is_jsonb(ty) {
+            w.put_u8(1);
+        }
         match ty.name() {
             "ltree" => types::ltree_to_sql(self, w),
             "lquery" => types::lquery_to_sql(self, w),
@@ -1382,6 +1408,7 @@ impl ToSql for &str {
             *ty,
             Type::VARCHAR
                 | Type::TEXT
+                | Type::JSON
                 | Type::BPCHAR
                 | Type::NAME
                 | Type::UNKNOWN
@@ -1397,7 +1424,8 @@ impl ToSql for &str {
                 | Type::ORACLE_NCLOB
                 | Type::ORACLE_BPCHARBYTE
                 | Type::ORACLE_VARCHARBYTE
-        ) || matches!(ty.kind(), Kind::Enum(_) | Kind::Set)
+        ) || is_jsonb(ty)
+            || matches!(ty.kind(), Kind::Enum(_) | Kind::Set)
             || ty == &Type::SQLSERVER_NVARCHAR
             || ty == &Type::SQLSERVER_NCHAR
             || ty == &Type::SQLSERVER_BPCHARBYTE
@@ -1411,6 +1439,10 @@ impl ToSql for &str {
     }
 
     to_sql_checked!();
+}
+
+fn is_jsonb(ty: &Type) -> bool {
+    matches!(*ty, Type::JSONB | Type::MYSQL_SYS_JSON | Type::MYSQL_JSON)
 }
 
 impl ToSql for Cow<'_, str> {
@@ -1467,29 +1499,31 @@ macro_rules! simple_to {
     }
 }
 
-simple_to!(bool, bool_to_sql, BOOL, SQLSERVER_SYS_BIT);
+simple_to!(bool, bool_to_sql, BOOL, SQLSERVER_SYS_BIT, MYSQL_TINYINT);
 simple_to!(i8, char_to_sql, CHAR, MYSQL_TINYINT, ORACLE_TINYINT);
 simple_to!(i16, int2_to_sql, INT2, SQLSERVER_SMALLINT);
+
+impl ToSql for u16 {
+    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        types::int4_to_sql(i32::from(*self), out);
+        Ok(IsNull::No)
+    }
+
+    accepts!(MYSQL_UNSIGNED_SMALLINT, INT4);
+    to_sql_checked!();
+}
+
 impl ToSql for i32 {
-    fn to_sql(&self, _: &Type, w: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+    fn to_sql(&self, ty: &Type, w: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        if accepts_mysql_integer(ty) {
+            return encode_mysql_integer(i64::from(*self), ty, w);
+        }
         types::int4_to_sql(*self, w);
         Ok(IsNull::No)
     }
 
     fn accepts(ty: &Type) -> bool {
-        matches!(
-            *ty,
-            Type::INT4
-                | Type::SQLSERVER_INT
-                | Type::MYSQL_INT1
-                | Type::MYSQL_INT3
-                | Type::MYSQL_MEDIUMINT
-                | Type::MYSQL_MIDDLEINT
-                | Type::MYSQL_YEAR
-                | Type::MYSQL_UNSIGNED_TINYINT
-                | Type::MYSQL_UNSIGNED_SMALLINT
-                | Type::MYSQL_UNSIGNED_MEDIUMINT
-        )
+        matches!(*ty, Type::INT4 | Type::SQLSERVER_INT) || accepts_mysql_integer(ty)
     }
 
     to_sql_checked!();
@@ -1505,7 +1539,81 @@ impl ToSql for u64 {
 
     to_sql_checked!();
 }
-simple_to!(i64, int8_to_sql, INT8, SQLSERVER_BIGINT);
+fn mysql_int4_range(ty: &Type) -> Option<(i32, i32)> {
+    match *ty {
+        Type::MYSQL_INT1 => Some((-128, 127)),
+        Type::MYSQL_INT3 | Type::MYSQL_MEDIUMINT | Type::MYSQL_MIDDLEINT => {
+            Some((-8_388_608, 8_388_607))
+        }
+        Type::MYSQL_UNSIGNED_TINYINT => Some((0, 255)),
+        Type::MYSQL_UNSIGNED_SMALLINT => Some((0, 65_535)),
+        Type::MYSQL_UNSIGNED_MEDIUMINT => Some((0, 16_777_215)),
+        _ => None,
+    }
+}
+
+fn accepts_mysql_integer(ty: &Type) -> bool {
+    matches!(
+        *ty,
+        Type::MYSQL_TINYINT | Type::BOOL | Type::MYSQL_SYS_BIT | Type::MYSQL_YEAR
+    ) || mysql_int4_range(ty).is_some()
+}
+
+fn encode_mysql_integer(
+    value: i64,
+    ty: &Type,
+    out: &mut BytesMut,
+) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+    match *ty {
+        Type::MYSQL_TINYINT => types::char_to_sql(i8::try_from(value)?, out),
+        Type::BOOL => match value {
+            0 => types::bool_to_sql(false, out),
+            1 => types::bool_to_sql(true, out),
+            _ => return Err("integer BOOL parameters require 0 or 1".into()),
+        },
+        Type::MYSQL_SYS_BIT => {
+            let value = u64::try_from(value)?;
+            let width = u64::from((u64::BITS - value.leading_zeros()).max(1));
+            return kingbase::MySqlBit::from_u64(width, value)?.to_sql(ty, out);
+        }
+        Type::MYSQL_YEAR => {
+            return kingbase::MySqlYear::new(i32::try_from(value)?)?.to_sql(ty, out);
+        }
+        _ => {
+            let (min, max) = mysql_int4_range(ty).expect("expected a MySQL INT4 domain");
+            let value = i32::try_from(value)?;
+            if !(min..=max).contains(&value) {
+                return Err(format!("integer value out of range for {}", ty.name()).into());
+            }
+            types::int4_to_sql(value, out);
+        }
+    }
+    Ok(IsNull::No)
+}
+
+impl ToSql for i64 {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        if accepts_mysql_integer(ty) {
+            return encode_mysql_integer(*self, ty, out);
+        }
+        if *ty == Type::INT4 {
+            types::int4_to_sql(i32::try_from(*self)?, out);
+        } else {
+            types::int8_to_sql(*self, out);
+        }
+        Ok(IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::INT8 | Type::SQLSERVER_BIGINT | Type::INT4) || accepts_mysql_integer(ty)
+    }
+
+    to_sql_checked!();
+}
 simple_to!(f32, float4_to_sql, FLOAT4, SQLSERVER_REAL);
 simple_to!(f64, float8_to_sql, FLOAT8, SQLSERVER_FLOAT);
 

@@ -351,6 +351,7 @@ enum Kind {
     Db,
     Parse,
     Encode,
+    SqlRewrite,
     Authentication,
     ConfigParse,
     Config,
@@ -363,6 +364,7 @@ enum Kind {
 struct ErrorInner {
     kind: Kind,
     cause: Option<Box<dyn error::Error + Sync + Send>>,
+    context: Option<&'static str>,
 }
 
 /// An error communicating with the Kingbase server.
@@ -370,7 +372,11 @@ pub struct Error(Box<ErrorInner>);
 
 impl fmt::Debug for Error {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt.debug_struct("Error")
+        let mut debug = fmt.debug_struct("Error");
+        if let Some(context) = self.0.context {
+            debug.field("context", &context);
+        }
+        debug
             .field("kind", &self.0.kind)
             .field("cause", &self.0.cause)
             .finish()
@@ -379,6 +385,9 @@ impl fmt::Debug for Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(context) = self.0.context {
+            write!(fmt, "{context}: ")?;
+        }
         match &self.0.kind {
             Kind::Io => fmt.write_str("error communicating with the server"),
             Kind::UnexpectedMessage => fmt.write_str("unexpected message from server"),
@@ -394,6 +403,13 @@ impl fmt::Display for Error {
             Kind::Db => fmt.write_str("db error"),
             Kind::Parse => fmt.write_str("error parsing response from server"),
             Kind::Encode => fmt.write_str("error encoding message to server"),
+            Kind::SqlRewrite => {
+                fmt.write_str("SQL parameter rewrite failed")?;
+                if let Some(cause) = &self.0.cause {
+                    write!(fmt, ": {cause}")?;
+                }
+                Ok(())
+            }
             Kind::Authentication => fmt.write_str("authentication error"),
             Kind::ConfigParse => fmt.write_str("invalid connection string"),
             Kind::Config => fmt.write_str("invalid configuration"),
@@ -437,7 +453,16 @@ impl Error {
     }
 
     fn new(kind: Kind, cause: Option<Box<dyn error::Error + Sync + Send>>) -> Error {
-        Error(Box::new(ErrorInner { kind, cause }))
+        Error(Box::new(ErrorInner {
+            kind,
+            cause,
+            context: None,
+        }))
+    }
+
+    pub(crate) fn call_direction_probe(mut self) -> Error {
+        self.0.context = Some("CALL parameter direction probe failed");
+        self
     }
 
     pub(crate) fn closed() -> Error {
@@ -462,6 +487,10 @@ impl Error {
 
     pub(crate) fn encode(e: io::Error) -> Error {
         Error::new(Kind::Encode, Some(Box::new(e)))
+    }
+
+    pub(crate) fn sql_rewrite(e: io::Error) -> Error {
+        Error::new(Kind::SqlRewrite, Some(Box::new(e)))
     }
 
     #[allow(clippy::wrong_self_convention)]

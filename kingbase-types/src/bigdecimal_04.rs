@@ -2,6 +2,7 @@ use bigdecimal_04::BigDecimal;
 use bytes::{Buf, BufMut, BytesMut};
 use std::error::Error;
 
+use crate::kingbase::{SqlServerMoney, accepts_sqlserver_money};
 use crate::{FromSql, IsNull, ToSql, Type};
 
 const SIGN_POS: u16 = 0x0000;
@@ -12,22 +13,40 @@ const SIGN_NINF: u16 = 0xF000;
 const MAX_DSCALE: i16 = 0x3FFF;
 
 impl<'a> FromSql<'a> for BigDecimal {
-    fn from_sql(_: &Type, raw: &[u8]) -> Result<BigDecimal, Box<dyn Error + Sync + Send>> {
+    fn from_sql(ty: &Type, raw: &[u8]) -> Result<BigDecimal, Box<dyn Error + Sync + Send>> {
+        if accepts_sqlserver_money(ty) {
+            let scaled = SqlServerMoney::from_sql(ty, raw)?.scaled_value();
+            return Ok(BigDecimal::new(scaled.into(), SqlServerMoney::SCALE_DIGITS));
+        }
         let text = numeric_to_string(raw)?;
         BigDecimal::parse_bytes(text.as_bytes(), 10).ok_or_else(|| "invalid NUMERIC value".into())
     }
 
-    accepts!(NUMERIC, SQLSERVER_SYS_NUMERIC);
+    accepts!(
+        NUMERIC,
+        SQLSERVER_SYS_NUMERIC,
+        SQLSERVER_SYS_MONEY,
+        SQLSERVER_SMALLMONEY
+    );
 }
 
 impl ToSql for BigDecimal {
-    fn to_sql(&self, _: &Type, w: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+    fn to_sql(&self, ty: &Type, w: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        if accepts_sqlserver_money(ty) {
+            let (coefficient, scale) = self.as_bigint_and_exponent();
+            return SqlServerMoney::from_decimal(&coefficient.to_string(), scale)?.to_sql(ty, w);
+        }
         let numeric = Numeric::try_from(self)?;
         numeric.write(w)?;
         Ok(IsNull::No)
     }
 
-    accepts!(NUMERIC, SQLSERVER_SYS_NUMERIC);
+    accepts!(
+        NUMERIC,
+        SQLSERVER_SYS_NUMERIC,
+        SQLSERVER_SYS_MONEY,
+        SQLSERVER_SMALLMONEY
+    );
 
     to_sql_checked!();
 }
@@ -41,7 +60,7 @@ struct Numeric {
 
 impl Numeric {
     fn try_from(value: &BigDecimal) -> Result<Numeric, Box<dyn Error + Sync + Send>> {
-        let (bigint, mut scale) = value.as_bigint_and_exponent();
+        let (bigint, scale) = value.as_bigint_and_exponent();
         if scale > i64::from(MAX_DSCALE) {
             return Err("NUMERIC scale out of range".into());
         }
@@ -53,18 +72,8 @@ impl Numeric {
             SIGN_POS
         };
 
-        if scale < 0 {
-            let zeros = usize::try_from(scale.checked_neg().ok_or("NUMERIC scale out of range")?)
-                .map_err(|_| "NUMERIC scale out of range")?;
-            coefficient.extend(std::iter::repeat_n('0', zeros));
-            scale = 0;
-        }
-
-        let dscale = scale as i16;
-        let scale = scale as usize;
-        let coefficient = coefficient.trim_start_matches('0');
-
-        if coefficient.is_empty() {
+        let dscale = scale.max(0) as i16;
+        if coefficient == "0" {
             return Ok(Numeric {
                 weight: 0,
                 sign: SIGN_POS,
@@ -73,7 +82,24 @@ impl Numeric {
             });
         }
 
-        let integer_len = coefficient.len().saturating_sub(scale);
+        // A negative scale adds integer digits. Check their weight before
+        // expanding the coefficient or allocating the digit groups.
+        let trailing_zeros = usize::try_from(scale.min(0).unsigned_abs())
+            .map_err(|_| "NUMERIC weight out of range")?;
+        let scale = dscale as usize;
+        let integer_len = coefficient
+            .len()
+            .checked_add(trailing_zeros)
+            .ok_or("NUMERIC weight out of range")?
+            .saturating_sub(scale);
+        let integer_groups = integer_len.div_ceil(4);
+        let mut weight = if integer_groups == 0 {
+            -1
+        } else {
+            i16::try_from(integer_groups - 1).map_err(|_| "NUMERIC weight out of range")?
+        };
+
+        coefficient.extend(std::iter::repeat_n('0', trailing_zeros));
         let mut groups = vec![];
 
         if integer_len > 0 {
@@ -92,7 +118,7 @@ impl Numeric {
         let mut fractional = String::new();
         if scale > coefficient.len() {
             fractional.extend(std::iter::repeat_n('0', scale - coefficient.len()));
-            fractional.push_str(coefficient);
+            fractional.push_str(&coefficient);
         } else if scale > 0 {
             fractional.push_str(&coefficient[coefficient.len() - scale..]);
         }
@@ -105,13 +131,6 @@ impl Numeric {
                 groups.push(parse_group(std::str::from_utf8(chunk)?)?);
             }
         }
-
-        let integer_groups = integer_len.div_ceil(4);
-        let mut weight = if integer_groups == 0 {
-            -1
-        } else {
-            i16::try_from(integer_groups - 1).map_err(|_| "NUMERIC weight out of range")?
-        };
 
         while groups.first() == Some(&0) {
             groups.remove(0);
@@ -400,6 +419,30 @@ mod tests {
             .expect("an out-of-range scale must be rejected");
         assert!(error.to_string().contains("scale out of range"));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn checks_numeric_weight_before_expanding_negative_scale() {
+        for ty in [Type::NUMERIC, Type::SQLSERVER_SYS_NUMERIC] {
+            let mut out = BytesMut::new();
+            BigDecimal::new(1.into(), -131_071)
+                .to_sql_checked(&ty, &mut out)
+                .unwrap();
+            assert_eq!(out, numeric(i16::MAX, SIGN_POS, 0, &[1000]));
+
+            out.clear();
+            let error = BigDecimal::new(1.into(), -131_072)
+                .to_sql_checked(&ty, &mut out)
+                .err()
+                .expect("a weight above i16::MAX must be rejected");
+            assert_eq!(error.to_string(), "NUMERIC weight out of range");
+            assert!(out.is_empty());
+
+            BigDecimal::new(0.into(), i64::MIN)
+                .to_sql_checked(&ty, &mut out)
+                .unwrap();
+            assert_eq!(out, numeric(0, SIGN_POS, 0, &[]));
+        }
     }
 
     #[test]

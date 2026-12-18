@@ -1,3 +1,7 @@
+fn test_url() -> String {
+    std::env::var("KINGBASE_TEST_URL").expect("set KINGBASE_TEST_URL to a KingbaseES test database")
+}
+
 use std::io::{Read, Write};
 use std::str::FromStr;
 use std::sync::mpsc;
@@ -12,8 +16,9 @@ use crate::binary_copy::{BinaryCopyInWriter, BinaryCopyOutIter};
 use fallible_iterator::FallibleIterator;
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn prepare() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     let stmt = client.prepare("SELECT 1::INT, $1::TEXT").unwrap();
     assert_eq!(stmt.params(), &[Type::TEXT]);
@@ -23,8 +28,9 @@ fn prepare() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn query_prepared() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     let stmt = client.prepare("SELECT $1::TEXT").unwrap();
     let rows = client.query(&stmt, &[&"hello"]).unwrap();
@@ -33,8 +39,9 @@ fn query_prepared() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn query_unprepared() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     let rows = client.query("SELECT $1::TEXT", &[&"hello"]).unwrap();
     assert_eq!(rows.len(), 1);
@@ -42,8 +49,9 @@ fn query_unprepared() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn transaction_commit() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     client
         .simple_query("CREATE TEMPORARY TABLE foo (id SERIAL PRIMARY KEY)")
@@ -63,8 +71,9 @@ fn transaction_commit() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn transaction_rollback() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     client
         .simple_query("CREATE TEMPORARY TABLE foo (id SERIAL PRIMARY KEY)")
@@ -83,8 +92,9 @@ fn transaction_rollback() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn transaction_drop() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     client
         .simple_query("CREATE TEMPORARY TABLE foo (id SERIAL PRIMARY KEY)")
@@ -103,33 +113,36 @@ fn transaction_drop() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn transaction_drop_immediate_rollback() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
-    let mut client2 = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
-
-    client
-        .simple_query("CREATE TABLE IF NOT EXISTS foo (id SERIAL PRIMARY KEY)")
-        .unwrap();
-
-    client
-        .execute("INSERT INTO foo VALUES (1) ON CONFLICT DO NOTHING", &[])
-        .unwrap();
-
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
+    let mut client2 = Client::connect(&test_url(), NoTls).unwrap();
+    let key = i64::from(std::process::id());
     let mut transaction = client.transaction().unwrap();
-
     transaction
-        .execute("SELECT * FROM foo FOR UPDATE", &[])
+        .query_one("SELECT pg_advisory_xact_lock($1)", &[&key])
         .unwrap();
 
+    let try_lock = "SELECT pg_try_advisory_xact_lock($1)";
+    assert!(
+        !client2
+            .query_one(try_lock, &[&key])
+            .unwrap()
+            .get::<_, bool>(0)
+    );
     drop(transaction);
-
-    let rows = client2.query("SELECT * FROM foo FOR UPDATE", &[]).unwrap();
-    assert_eq!(rows.len(), 1);
+    assert!(
+        client2
+            .query_one(try_lock, &[&key])
+            .unwrap()
+            .get::<_, bool>(0)
+    );
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn nested_transactions() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     client
         .batch_execute("CREATE TEMPORARY TABLE foo (id INT PRIMARY KEY)")
@@ -179,8 +192,9 @@ fn nested_transactions() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn savepoints() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     client
         .batch_execute("CREATE TEMPORARY TABLE foo (id INT PRIMARY KEY)")
@@ -230,8 +244,9 @@ fn savepoints() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn copy_in() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     client
         .simple_query("CREATE TEMPORARY TABLE foo (id INT, name TEXT)")
@@ -253,8 +268,9 @@ fn copy_in() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn copy_in_abort() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     client
         .simple_query("CREATE TEMPORARY TABLE foo (id INT, name TEXT)")
@@ -272,8 +288,9 @@ fn copy_in_abort() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn binary_copy_in() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     client
         .simple_query("CREATE TEMPORARY TABLE foo (id INT, name TEXT)")
@@ -297,8 +314,9 @@ fn binary_copy_in() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn copy_out() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     client
         .simple_query(
@@ -318,8 +336,9 @@ fn copy_out() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn binary_copy_out() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     client
         .simple_query(
@@ -344,8 +363,9 @@ fn binary_copy_out() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn portal() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     client
         .simple_query(
@@ -371,8 +391,9 @@ fn portal() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn cancel_query() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     let cancel_token = client.cancel_token();
     let cancel_thread = thread::spawn(move || {
@@ -389,8 +410,9 @@ fn cancel_query() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn notifications_iter() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     client
         .batch_execute(
@@ -409,8 +431,9 @@ fn notifications_iter() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn notifications_blocking_iter() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     client
         .batch_execute(
@@ -422,7 +445,7 @@ fn notifications_blocking_iter() {
         .unwrap();
 
     thread::spawn(|| {
-        let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+        let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
         thread::sleep(Duration::from_secs(1));
         client
@@ -442,8 +465,9 @@ fn notifications_blocking_iter() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn notifications_timeout_iter() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
     client
         .batch_execute(
@@ -455,7 +479,7 @@ fn notifications_timeout_iter() {
         .unwrap();
 
     thread::spawn(|| {
-        let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+        let mut client = Client::connect(&test_url(), NoTls).unwrap();
 
         thread::sleep(Duration::from_secs(1));
         client
@@ -479,9 +503,10 @@ fn notifications_timeout_iter() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn notice_callback() {
     let (notice_tx, notice_rx) = mpsc::sync_channel(64);
-    let mut client = Config::from_str("host=localhost port=5433 user=postgres")
+    let mut client = Config::from_str(&test_url())
         .unwrap()
         .notice_callback(move |n| notice_tx.send(n).unwrap())
         .connect(NoTls)
@@ -495,12 +520,14 @@ fn notice_callback() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn explicit_close() {
-    let client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let client = Client::connect(&test_url(), NoTls).unwrap();
     client.close().unwrap();
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn check_send() {
     fn is_send<T: Send>() {}
 
@@ -510,8 +537,9 @@ fn check_send() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn is_closed() {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let mut client = Client::connect(&test_url(), NoTls).unwrap();
     assert!(!client.is_closed());
     client.check_connection().unwrap();
 
@@ -519,7 +547,7 @@ fn is_closed() {
     let pid: i32 = row.get(0);
 
     {
-        let mut client2 = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+        let mut client2 = Client::connect(&test_url(), NoTls).unwrap();
         client2
             .query("SELECT pg_terminate_backend($1)", &[&pid])
             .unwrap();

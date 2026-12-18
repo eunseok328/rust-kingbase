@@ -18,7 +18,7 @@
 //! let connector = MakeTlsConnector::new(connector);
 //!
 //! let connect_future = tokio_kingbase::connect(
-//!     "host=localhost user=postgres sslmode=require",
+//!     "host=localhost user=system sslmode=require",
 //!     connector,
 //! );
 //! # }
@@ -44,7 +44,7 @@
 //! let connector = MakeTlsConnector::new(connector);
 //!
 //! let client = kingbase::Client::connect(
-//!     "host=localhost user=postgres sslmode=require",
+//!     "host=localhost user=system sslmode=require",
 //!     connector,
 //! )?;
 //! # }

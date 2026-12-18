@@ -1,9 +1,11 @@
 [package]
 name = "codegen"
-version = "0.1.0"
+version.workspace = true
+publish = false
+repository.workspace = true
+description = "Maintainer tool for generating Kingbase protocol metadata"
 edition = "2024"
 rust-version = "1.85"
-authors = ["Steven Fackler <sfackler@gmail.com>"]
 
 [dependencies]
 phf_codegen = "0.13"

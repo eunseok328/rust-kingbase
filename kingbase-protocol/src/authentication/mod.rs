@@ -26,13 +26,13 @@ mod test {
 
     #[test]
     fn md5() {
-        let username = b"md5_user";
+        let username = b"fixture_user";
         let password = b"password";
         let salt = [0x2a, 0x3d, 0x8f, 0xe0];
 
         assert_eq!(
             md5_hash(username, password, salt),
-            "md562af4dd09bbb41884907a838a3233294"
+            "md576553eeb281ff88e453d53adf7f2d5cb"
         );
     }
 }

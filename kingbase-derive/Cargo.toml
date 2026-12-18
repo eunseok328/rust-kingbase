@@ -1,11 +1,10 @@
 [package]
 name = "kingbase-derive"
-version = "0.4.9"
-authors = ["Steven Fackler <sfackler@palantir.com>"]
+version.workspace = true
 license = "MIT OR Apache-2.0"
 edition = "2024"
 description = "An internal crate used by kingbase-types"
-repository = "https://github.com/eunseok328/rust-kingbase"
+repository.workspace = true
 rust-version = "1.85"
 
 [lib]

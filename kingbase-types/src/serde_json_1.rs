@@ -1,4 +1,4 @@
-use crate::{FromSql, IsNull, ToSql, Type};
+use crate::{FromSql, IsNull, ToSql, Type, is_jsonb};
 use bytes::{BufMut, BytesMut};
 use serde_1::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json_1::Value;
@@ -13,10 +13,6 @@ use std::io::Read;
 /// It applies to the shared JSON type (OID 114); JSONB decoding stays strict.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct Json<T>(pub T);
-
-fn is_jsonb(ty: &Type) -> bool {
-    matches!(*ty, Type::JSONB | Type::MYSQL_SYS_JSON | Type::MYSQL_JSON)
-}
 
 impl<T: Serialize> Serialize for Json<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

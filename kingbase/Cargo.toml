@@ -1,11 +1,10 @@
 [package]
 name = "kingbase"
-version = "0.19.14"
-authors = ["Steven Fackler <sfackler@gmail.com>"]
+version.workspace = true
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "A native, synchronous Kingbase client"
-repository = "https://github.com/eunseok328/rust-kingbase"
+repository.workspace = true
 readme = "../README.md"
 keywords = ["database", "kingbase", "sql"]
 categories = ["database"]
@@ -50,7 +49,7 @@ futures-util = { version = "0.3.14", default-features = false, features = [
   "sink",
 ] }
 log = "0.4"
-tokio-kingbase = { version = "0.7.18", path = "../tokio-kingbase" }
+tokio-kingbase = { workspace = true, features = ["runtime"] }
 tokio = { version = "1.0", features = ["rt", "time"] }
 
 [dev-dependencies]

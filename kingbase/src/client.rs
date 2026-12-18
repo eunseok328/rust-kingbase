@@ -1,12 +1,12 @@
 use crate::connection::Connection;
 use crate::{
-    CancelToken, Config, CopyInWriter, CopyOutReader, Notifications, RowIter, Statement,
-    ToStatement, Transaction, TransactionBuilder,
+    CallParameterDirection, CancelToken, CompatibleMode, CompatibleModeProbe, Config, CopyInWriter,
+    CopyOutReader, Notifications, RowIter, Statement, ToStatement, Transaction, TransactionBuilder,
 };
 use std::task::Poll;
 use std::time::Duration;
 use tokio_kingbase::tls::{MakeTlsConnect, TlsConnect};
-use tokio_kingbase::types::{BorrowToSql, ToSql, Type};
+use tokio_kingbase::types::{BorrowToSql, ToSql, Type, TypeSystem};
 use tokio_kingbase::{Error, Row, SimpleQueryMessage, Socket};
 
 /// A synchronous PostgreSQL client.
@@ -46,6 +46,29 @@ impl Client {
         Config::new()
     }
 
+    /// Returns the compatibility mode selected by the driver during connection startup.
+    pub fn compatible_mode(&self) -> CompatibleMode {
+        self.client.compatible_mode()
+    }
+
+    /// Returns the startup probe result, including the reason for a fallback to Pg.
+    pub fn compatible_mode_probe(&self) -> CompatibleModeProbe {
+        self.client.compatible_mode_probe()
+    }
+
+    /// Returns the type system selected by the driver for this connection.
+    pub fn type_system(&self) -> TypeSystem {
+        self.client.type_system()
+    }
+
+    /// Returns a KingbaseES server setting from the startup compatibility probe.
+    ///
+    /// This snapshot describes what the driver observed when connecting.
+    /// To read the server's current session value, use `current_setting` in SQL.
+    pub fn kingbase_server_setting(&self, name: &str) -> Option<String> {
+        self.client.kingbase_server_setting(name)
+    }
+
     /// Executes a statement, returning the number of rows modified.
     ///
     /// A statement may contain parameters, specified by `$n`, where `n` is the index of the parameter of the list
@@ -63,7 +86,7 @@ impl Client {
     /// use kingbase::{Client, NoTls};
     ///
     /// # fn main() -> Result<(), kingbase::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+    /// let mut client = Client::connect("host=localhost user=system", NoTls)?;
     ///
     /// let bar = 1i32;
     /// let baz = true;
@@ -103,7 +126,7 @@ impl Client {
     /// use kingbase::{Client, NoTls, types::Type};
     ///
     /// # fn main() -> Result<(), kingbase::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+    /// let mut client = Client::connect("host=localhost user=system", NoTls)?;
     ///
     /// let bar = 1i32;
     /// let baz = true;
@@ -140,7 +163,7 @@ impl Client {
     /// use kingbase::{Client, NoTls};
     ///
     /// # fn main() -> Result<(), kingbase::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+    /// let mut client = Client::connect("host=localhost user=system", NoTls)?;
     ///
     /// let baz = true;
     /// for row in client.query("SELECT foo FROM bar WHERE baz = $1", &[&baz])? {
@@ -174,7 +197,7 @@ impl Client {
     /// use kingbase::{Client, NoTls};
     ///
     /// # fn main() -> Result<(), kingbase::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+    /// let mut client = Client::connect("host=localhost user=system", NoTls)?;
     ///
     /// let baz = true;
     /// let row = client.query_one("SELECT foo FROM bar WHERE baz = $1", &[&baz])?;
@@ -208,7 +231,7 @@ impl Client {
     /// use kingbase::{Client, NoTls};
     ///
     /// # fn main() -> Result<(), kingbase::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+    /// let mut client = Client::connect("host=localhost user=system", NoTls)?;
     ///
     /// let baz = true;
     /// let row = client.query_opt("SELECT foo FROM bar WHERE baz = $1", &[&baz])?;
@@ -247,7 +270,7 @@ impl Client {
     /// use std::iter;
     ///
     /// # fn main() -> Result<(), kingbase::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+    /// let mut client = Client::connect("host=localhost user=system", NoTls)?;
     ///
     /// let baz = true;
     /// let mut it = client.query_raw("SELECT foo FROM bar WHERE baz = $1", iter::once(baz))?;
@@ -268,7 +291,7 @@ impl Client {
     /// use kingbase::types::ToSql;
     /// use fallible_iterator::FallibleIterator;
     /// # fn main() -> Result<(), kingbase::Error> {
-    /// # let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+    /// # let mut client = Client::connect("host=localhost user=system", NoTls)?;
     ///
     /// let params: Vec<String> = vec![
     ///     "first param".into(),
@@ -315,6 +338,20 @@ impl Client {
     ) -> Result<Vec<Row>, Error> {
         self.connection
             .block_on(self.client.query_typed(query, params))
+    }
+
+    /// Executes a typed KingbaseES call with a direction for each binding slot,
+    /// bypassing the server catalog lookup for argument directions.
+    pub fn query_typed_with_directions(
+        &mut self,
+        query: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+        directions: &[CallParameterDirection],
+    ) -> Result<Vec<Row>, Error> {
+        self.connection.block_on(
+            self.client
+                .query_typed_with_directions(query, params, directions),
+        )
     }
 
     /// Like `query_one`, but requires the types of query parameters to be explicitly specified.
@@ -378,7 +415,7 @@ impl Client {
     /// use kingbase::types::{ToSql, Type};
     /// use fallible_iterator::FallibleIterator;
     /// # fn main() -> Result<(), kingbase::Error> {
-    /// # let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+    /// # let mut client = Client::connect("host=localhost user=system", NoTls)?;
     ///
     /// let params: Vec<(String, Type)> = vec![
     ///     ("first param".into(), Type::TEXT),
@@ -418,7 +455,7 @@ impl Client {
     /// use kingbase::{Client, NoTls};
     ///
     /// # fn main() -> Result<(), kingbase::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+    /// let mut client = Client::connect("host=localhost user=system", NoTls)?;
     ///
     /// let statement = client.prepare("SELECT name FROM people WHERE id = $1")?;
     ///
@@ -446,7 +483,7 @@ impl Client {
     /// use kingbase::types::Type;
     ///
     /// # fn main() -> Result<(), kingbase::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+    /// let mut client = Client::connect("host=localhost user=system", NoTls)?;
     ///
     /// let statement = client.prepare_typed(
     ///     "SELECT name FROM people WHERE id = $1",
@@ -466,6 +503,20 @@ impl Client {
             .block_on(self.client.prepare_typed(query, types))
     }
 
+    /// Prepares a KingbaseES call with a direction for each typed binding slot.
+    /// Use a typed null for an output-only slot when executing the statement.
+    pub fn prepare_typed_with_directions(
+        &mut self,
+        query: &str,
+        types: &[Type],
+        directions: &[CallParameterDirection],
+    ) -> Result<Statement, Error> {
+        self.connection.block_on(
+            self.client
+                .prepare_typed_with_directions(query, types, directions),
+        )
+    }
+
     /// Executes a `COPY FROM STDIN` statement, returning the number of rows created.
     ///
     /// The `query` argument can either be a `Statement`, or a raw query string. The data in the provided reader is
@@ -481,7 +532,7 @@ impl Client {
     /// use std::io::Write;
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+    /// let mut client = Client::connect("host=localhost user=system", NoTls)?;
     ///
     /// let mut writer = client.copy_in("COPY people FROM stdin")?;
     /// writer.write_all(b"1\tjohn\n2\tjane\n")?;
@@ -509,7 +560,7 @@ impl Client {
     /// use std::io::Read;
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+    /// let mut client = Client::connect("host=localhost user=system", NoTls)?;
     ///
     /// let mut reader = client.copy_out("COPY people TO stdout")?;
     /// let mut buf = vec![];
@@ -587,7 +638,7 @@ impl Client {
     /// use kingbase::{Client, NoTls};
     ///
     /// # fn main() -> Result<(), kingbase::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+    /// let mut client = Client::connect("host=localhost user=system", NoTls)?;
     ///
     /// let mut transaction = client.transaction()?;
     /// transaction.execute("UPDATE foo SET bar = 10", &[])?;
@@ -613,7 +664,7 @@ impl Client {
     /// use kingbase::{Client, IsolationLevel, NoTls};
     ///
     /// # fn main() -> Result<(), kingbase::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+    /// let mut client = Client::connect("host=localhost user=system", NoTls)?;
     ///
     /// let mut transaction = client.build_transaction()
     ///     .isolation_level(IsolationLevel::RepeatableRead)
@@ -648,7 +699,7 @@ impl Client {
     /// use std::time::Duration;
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+    /// let mut client = Client::connect("host=localhost user=system", NoTls)?;
     ///
     /// let cancel_token = client.cancel_token();
     ///

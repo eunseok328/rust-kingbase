@@ -3,6 +3,7 @@ use uuid_08::Uuid;
 use crate::types::test_type;
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_uuid_params() {
     test_type(
         "UUID",

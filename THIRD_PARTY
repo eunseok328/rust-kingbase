@@ -1,4 +1,4 @@
-Rust-Kingbase contains some third-party content.
+Rust-Kingbase is derived from rust-postgres and modified to support KingbaseES.
 
 -------------------------------------------------------------------------------
 

@@ -79,12 +79,23 @@ jobs:
         env:
           RUSTFLAGS: --cfg getrandom_backend="wasm_js"
 
+  windows-system-time:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        toolchain: ['1.85.0', stable]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - run: cargo test --locked -p kingbase-types --test type_boundaries system_time
+
   test:
     name: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - run: docker compose up -d
       - uses: dtolnay/rust-toolchain@1.85.0
       - run: echo "version=$(rustc --version)" >> $GITHUB_OUTPUT
         id: rust-version
@@ -103,6 +114,30 @@ jobs:
         with:
           path: target
           key: test-target-${{ runner.os }}-${{ steps.rust-version.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-      - run: cargo test --all
-      - run: cargo test --manifest-path tokio-kingbase/Cargo.toml --no-default-features
-      - run: cargo test --manifest-path tokio-kingbase/Cargo.toml --all-features
+      - run: cargo test --locked --workspace
+      - run: cargo test --locked -p tokio-kingbase --no-default-features
+      - run: cargo test --locked -p tokio-kingbase --all-features
+      - name: Report database compatibility tests by mode
+        if: ${{ !cancelled() }}
+        env:
+          KINGBASE_PG_URL: ${{ github.event_name == 'push' && secrets.KINGBASE_PG_URL || '' }}
+          KINGBASE_MYSQL_URL: ${{ github.event_name == 'push' && secrets.KINGBASE_MYSQL_URL || '' }}
+          KINGBASE_ORACLE_URL: ${{ github.event_name == 'push' && secrets.KINGBASE_ORACLE_URL || '' }}
+          KINGBASE_SQLSERVER_URL: ${{ github.event_name == 'push' && secrets.KINGBASE_SQLSERVER_URL || '' }}
+        run: |
+          result=0
+          {
+            printf '| Mode | Result |\n| --- | --- |\n'
+            for mode in pg mysql oracle sqlserver; do
+              url_var="KINGBASE_${mode^^}_URL"
+              if [[ -z "${!url_var}" ]]; then
+                printf '| %s | Skipped (%s unavailable for this run) |\n' "$mode" "$url_var"
+              elif cargo test --locked -p tokio-kingbase --features with-chrono-0_4,with-serde_json-1,with-rust_decimal-1,with-bigdecimal-0_4 --test placeholder_compat "${mode}_live_" -- --ignored >&2; then
+                printf '| %s | Passed |\n' "$mode"
+              else
+                printf '| %s | Failed (see test output) |\n' "$mode"
+                result=1
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$result"

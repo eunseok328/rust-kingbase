@@ -1,5 +1,8 @@
 use crate::connection::ConnectionRef;
-use crate::{CancelToken, CopyInWriter, CopyOutReader, Portal, RowIter, Statement, ToStatement};
+use crate::{
+    CallParameterDirection, CancelToken, CopyInWriter, CopyOutReader, Portal, RowIter, Statement,
+    ToStatement,
+};
 use tokio_kingbase::types::{BorrowToSql, ToSql, Type, kingbase::RefCursor};
 use tokio_kingbase::{Error, Row, SimpleQueryMessage};
 
@@ -58,6 +61,21 @@ impl<'a> Transaction<'a> {
                 .as_ref()
                 .unwrap()
                 .prepare_typed(query, types),
+        )
+    }
+
+    /// Like [`crate::Client::prepare_typed_with_directions`].
+    pub fn prepare_typed_with_directions(
+        &mut self,
+        query: &str,
+        types: &[Type],
+        directions: &[CallParameterDirection],
+    ) -> Result<Statement, Error> {
+        self.connection.block_on(
+            self.transaction
+                .as_ref()
+                .unwrap()
+                .prepare_typed_with_directions(query, types, directions),
         )
     }
 
@@ -140,6 +158,21 @@ impl<'a> Transaction<'a> {
                 .as_ref()
                 .unwrap()
                 .query_typed(statement, params),
+        )
+    }
+
+    /// Like [`crate::Client::query_typed_with_directions`].
+    pub fn query_typed_with_directions(
+        &mut self,
+        query: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+        directions: &[CallParameterDirection],
+    ) -> Result<Vec<Row>, Error> {
+        self.connection.block_on(
+            self.transaction
+                .as_ref()
+                .unwrap()
+                .query_typed_with_directions(query, params, directions),
         )
     }
 

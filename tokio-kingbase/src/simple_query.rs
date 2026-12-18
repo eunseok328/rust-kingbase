@@ -35,7 +35,9 @@ pub async fn simple_query(client: &InnerClient, query: &str) -> Result<SimpleQue
     debug!("executing simple query: {query}");
 
     let buf = encode(client, query)?;
-    let responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+    let responses = client
+        .send(RequestMessages::Single(FrontendMessage::Raw(buf)))
+        .await?;
 
     Ok(SimpleQueryStream {
         responses,
@@ -47,7 +49,9 @@ pub async fn batch_execute(client: &InnerClient, query: &str) -> Result<(), Erro
     debug!("executing statement batch: {query}");
 
     let buf = encode(client, query)?;
-    let mut responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+    let mut responses = client
+        .send(RequestMessages::Single(FrontendMessage::Raw(buf)))
+        .await?;
 
     loop {
         match responses.next().await? {

@@ -24,8 +24,29 @@ impl Drop for StatementInner {
                 frontend::sync(buf);
                 buf.split().freeze()
             });
-            let _ = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)));
+            let _ = client.send_unordered(RequestMessages::Single(FrontendMessage::Raw(buf)));
         }
+    }
+}
+
+// Once Parse has been queued, dropping this value must close the name even if
+// preparation fails or is cancelled before the type metadata arrives.
+pub(crate) struct PendingStatement(StatementInner);
+
+impl PendingStatement {
+    pub(crate) fn new(client: &Arc<InnerClient>, name: String) -> Self {
+        Self(StatementInner {
+            client: Arc::downgrade(client),
+            name,
+            params: Vec::new(),
+            columns: Vec::new(),
+        })
+    }
+
+    pub(crate) fn finish(mut self, params: Vec<Type>, columns: Vec<Column>) -> Statement {
+        self.0.params = params;
+        self.0.columns = columns;
+        Statement(Arc::new(self.0))
     }
 }
 
@@ -36,20 +57,6 @@ impl Drop for StatementInner {
 pub struct Statement(Arc<StatementInner>);
 
 impl Statement {
-    pub(crate) fn new(
-        inner: &Arc<InnerClient>,
-        name: String,
-        params: Vec<Type>,
-        columns: Vec<Column>,
-    ) -> Statement {
-        Statement(Arc::new(StatementInner {
-            client: Arc::downgrade(inner),
-            name,
-            params,
-            columns,
-        }))
-    }
-
     pub(crate) fn unnamed(params: Vec<Type>, columns: Vec<Column>) -> Statement {
         Statement(Arc::new(StatementInner {
             client: Weak::new(),

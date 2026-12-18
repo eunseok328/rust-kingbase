@@ -7,6 +7,7 @@ use crate::connect;
 use crate::types::test_type;
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_naive_date_time_params() {
     fn make_check(time: &str) -> (Option<NaiveDateTime>, &str) {
         (
@@ -27,6 +28,7 @@ async fn test_naive_date_time_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_with_special_naive_date_time_params() {
     fn make_check(time: &str) -> (Timestamp<NaiveDateTime>, &str) {
         (
@@ -50,6 +52,7 @@ async fn test_with_special_naive_date_time_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_date_time_params() {
     fn make_check(time: &str) -> (Option<DateTime<Utc>>, &str) {
         (
@@ -74,6 +77,7 @@ async fn test_date_time_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_with_special_date_time_params() {
     fn make_check(time: &str) -> (Timestamp<DateTime<Utc>>, &str) {
         (
@@ -99,6 +103,7 @@ async fn test_with_special_date_time_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_date_params() {
     fn make_check(time: &str) -> (Option<NaiveDate>, &str) {
         (
@@ -119,6 +124,7 @@ async fn test_date_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_with_special_date_params() {
     fn make_check(date: &str) -> (Date<NaiveDate>, &str) {
         (
@@ -140,6 +146,7 @@ async fn test_with_special_date_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_time_params() {
     fn make_check(time: &str) -> (Option<NaiveTime>, &str) {
         (
@@ -160,6 +167,7 @@ async fn test_time_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_special_params_without_wrapper() {
     async fn assert_overflows<T>(client: &mut Client, val: &str, sql_type: &str)
     where
@@ -174,7 +182,7 @@ async fn test_special_params_without_wrapper() {
         assert_eq!(err.to_string(), "error deserializing column 0");
     }
 
-    let mut client = connect("user=postgres").await;
+    let mut client = connect().await;
 
     assert_overflows::<DateTime<Utc>>(&mut client, "'-infinity'", "timestamptz").await;
     assert_overflows::<DateTime<Utc>>(&mut client, "'infinity'", "timestamptz").await;

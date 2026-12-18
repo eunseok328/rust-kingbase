@@ -2,8 +2,8 @@
 
 #![allow(clippy::doc_overindented_list_items)]
 
-use crate::Client;
 use crate::connection::Connection;
+use crate::{Client, CompatibleMode};
 use log::info;
 use std::fmt;
 use std::net::IpAddr;
@@ -35,7 +35,8 @@ use tokio_kingbase::{Error, Socket};
 /// * `password` - The password to authenticate with.
 /// * `kingbase_client_cert` - Path to a PEM or DER client certificate for KingbaseES RSA `kcert` authentication.
 ///     Requires the `with-kingbase-cert` feature. This is separate from TLS client authentication.
-/// * `kingbase_client_key` - Path to the RSA private key (PEM/DER, including PKCS#8) or a PKCS#12 (`.p12`/`.pfx`) bundle.
+/// * `kingbase_client_key` - Path to the RSA private key (PEM/DER, including PKCS#8) or a PKCS#12 bundle.
+///   A PKCS#12 bundle is detected by its contents and does not require a filename extension.
 ///     A PKCS#12 bundle can supply both the certificate and key.
 /// * `kingbase_client_key_password` - Password for the private key or PKCS#12 bundle, separate from `password`.
 ///     The database password is additionally required for `kcert_scram`.
@@ -65,7 +66,7 @@ use tokio_kingbase::{Error, Socket};
 ///             The value for `host` is ignored unless the authentication method requires it,
 ///             in which case it will be used as the host name.
 /// * `port` - The port to connect to. Multiple ports can be specified, separated by commas. The number of ports must be
-///     either 1, in which case it will be used for all hosts, or the same as the number of hosts. Defaults to 5432 if
+///     either 1, in which case it will be used for all hosts, or the same as the number of hosts. Defaults to 54321 if
 ///     omitted or the empty string.
 /// * `connect_timeout` - The time limit in seconds applied to each socket-level connection attempt. Note that hostnames
 ///     can resolve to multiple IP addresses, and this limit is applied to each address. Defaults to no timeout.
@@ -96,24 +97,24 @@ use tokio_kingbase::{Error, Socket};
 /// ## Examples
 ///
 /// ```not_rust
-/// host=localhost user=postgres connect_timeout=10 keepalives=0
+/// host=localhost user=system connect_timeout=10 keepalives=0
 /// ```
 ///
 /// ```not_rust
-/// host=/var/run/postgresql,localhost port=1234 user=postgres password='password with spaces'
+/// host=/var/run/kingbase,localhost port=1234 user=system password='password with spaces'
 /// ```
 ///
 /// ```not_rust
-/// host=host1,host2,host3 port=1234,,5678 hostaddr=127.0.0.1,127.0.0.2,127.0.0.3 user=postgres target_session_attrs=read-write
+/// host=host1,host2,host3 port=1234,,5678 hostaddr=127.0.0.1,127.0.0.2,127.0.0.3 user=system target_session_attrs=read-write
 /// ```
 ///
 /// ```not_rust
-/// host=host1,host2,host3 port=1234,,5678 user=postgres target_session_attrs=read-write
+/// host=host1,host2,host3 port=1234,,5678 user=system target_session_attrs=read-write
 /// ```
 ///
 /// # Url
 ///
-/// This format resembles a URL with a scheme of either `postgres://` or `postgresql://`. All components are optional,
+/// This format resembles a URL with the `kingbase://` scheme. All components are optional,
 /// and the format accepts query parameters for all of the key-value pairs described in the section above. Multiple
 /// host/port pairs can be comma-separated. Unix socket paths in the host section of the URL should be percent-encoded,
 /// as the path component of the URL specifies the database name.
@@ -121,19 +122,19 @@ use tokio_kingbase::{Error, Socket};
 /// ## Examples
 ///
 /// ```not_rust
-/// postgresql://user@localhost
+/// kingbase://user@localhost
 /// ```
 ///
 /// ```not_rust
-/// postgresql://user:password@%2Fvar%2Frun%2Fpostgresql/mydb?connect_timeout=10
+/// kingbase://user:password@%2Fvar%2Frun%2Fkingbase/mydb?connect_timeout=10
 /// ```
 ///
 /// ```not_rust
-/// postgresql://user@host1:1234,host2,host3:5678?target_session_attrs=read-write
+/// kingbase://user@host1:1234,host2,host3:5678?target_session_attrs=read-write
 /// ```
 ///
 /// ```not_rust
-/// postgresql:///mydb?user=user&host=/var/run/postgresql
+/// kingbase:///mydb?user=user&host=/var/run/kingbase
 /// ```
 #[derive(Clone)]
 pub struct Config {
@@ -333,7 +334,7 @@ impl Config {
     /// Adds a port to the configuration.
     ///
     /// Multiple ports can be specified by calling this method multiple times. There must either be no ports, in which
-    /// case the default of 5432 is used, a single port, in which it is used for all hosts, or the same number of ports
+    /// case the default of 54321 is used, a single port, in which it is used for all hosts, or the same number of ports
     /// as hosts.
     pub fn port(&mut self, port: u16) -> &mut Config {
         self.config.port(port);
@@ -445,6 +446,20 @@ impl Config {
     /// Gets the requirements of the session.
     pub fn get_target_session_attrs(&self) -> TargetSessionAttrs {
         self.config.get_target_session_attrs()
+    }
+
+    /// Requires the specified compatibility mode at connection startup.
+    ///
+    /// Plain PostgreSQL without a reported mode satisfies `CompatibleMode::Pg`.
+    /// A failed probe or an unrecognized mode causes the connection attempt to fail.
+    pub fn expected_compatible_mode(&mut self, mode: CompatibleMode) -> &mut Config {
+        self.config.expected_compatible_mode(mode);
+        self
+    }
+
+    /// Returns the compatibility mode required by this configuration, if set.
+    pub fn get_expected_compatible_mode(&self) -> Option<CompatibleMode> {
+        self.config.get_expected_compatible_mode()
     }
 
     /// Sets the channel binding behavior.

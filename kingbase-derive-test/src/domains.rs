@@ -1,14 +1,14 @@
 use crate::test_type;
-use kingbase::{Client, NoTls};
 use kingbase_types::{FromSql, ToSql, WrongType};
 use std::error::Error;
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn defaults() {
     #[derive(FromSql, ToSql, Debug, PartialEq)]
     struct SessionId(Vec<u8>);
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.execute(
         "CREATE DOMAIN pg_temp.\"SessionId\" AS bytea CHECK(octet_length(VALUE) = 16);",
         &[],
@@ -26,12 +26,13 @@ fn defaults() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn name_overrides() {
     #[derive(FromSql, ToSql, Debug, PartialEq)]
     #[kingbase(name = "session_id")]
     struct SessionId(Vec<u8>);
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.execute(
         "CREATE DOMAIN pg_temp.session_id AS bytea CHECK(octet_length(VALUE) = 16);",
         &[],
@@ -49,11 +50,12 @@ fn name_overrides() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn wrong_name() {
     #[derive(FromSql, ToSql, Debug, PartialEq)]
     struct SessionId(Vec<u8>);
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.execute(
         "CREATE DOMAIN pg_temp.session_id AS bytea CHECK(octet_length(VALUE) = 16);",
         &[],
@@ -67,12 +69,13 @@ fn wrong_name() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn wrong_type() {
     #[derive(FromSql, ToSql, Debug, PartialEq)]
     #[kingbase(name = "session_id")]
     struct SessionId(i32);
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.execute(
         "CREATE DOMAIN pg_temp.session_id AS bytea CHECK(octet_length(VALUE) = 16);",
         &[],
@@ -86,6 +89,7 @@ fn wrong_type() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn domain_in_composite() {
     #[derive(FromSql, ToSql, Debug, PartialEq)]
     #[kingbase(name = "domain")]
@@ -97,7 +101,7 @@ fn domain_in_composite() {
         domain: Domain,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.batch_execute(
         "
             CREATE DOMAIN pg_temp.domain AS TEXT;\
@@ -121,6 +125,7 @@ fn domain_in_composite() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn composite_in_domain_in_composite() {
     #[derive(FromSql, ToSql, Debug, PartialEq)]
     #[kingbase(name = "leaf_composite")]
@@ -138,12 +143,17 @@ fn composite_in_domain_in_composite() {
         domain: Domain,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
-    conn.batch_execute("CREATE TYPE leaf_composite AS (prim integer); CREATE DOMAIN domain AS leaf_composite; CREATE TYPE root_composite AS (domain domain);").unwrap();
+    let mut conn = crate::connect();
+    conn.batch_execute(
+        "CREATE TYPE pg_temp.leaf_composite AS (prim integer);
+         CREATE DOMAIN pg_temp.domain AS pg_temp.leaf_composite;
+         CREATE TYPE pg_temp.root_composite AS (domain pg_temp.domain);",
+    )
+    .unwrap();
 
     test_type(
         &mut conn,
-        "root_composite",
+        "pg_temp.root_composite",
         &[(
             RootComposite {
                 domain: Domain(LeafComposite { prim: 1 }),

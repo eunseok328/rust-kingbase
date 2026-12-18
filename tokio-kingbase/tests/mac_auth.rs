@@ -53,10 +53,37 @@ async fn mac_after_password() {
 }
 
 #[tokio::test]
-async fn repeated_mac_requests_and_md5() {
+async fn repeated_mac_in_the_same_phase_closes_without_a_second_response() {
+    for after_password in [false, true] {
+        let (port, task) = support::server(move |stream| {
+            if after_password {
+                support::request(stream, 3);
+                assert_eq!(support::receive(stream, b'p'), b"secret\0");
+            }
+            support::mac(stream);
+            support::request(stream, 19);
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        });
+        let error = config(port, Some("secret"))
+            .connect(NoTls)
+            .await
+            .err()
+            .expect("duplicate MAC request must fail authentication");
+        assert_eq!(error.to_string(), "authentication error");
+        assert!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .to_string()
+                .contains("repeated Kingbase MAC authentication request")
+        );
+        task.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn mac_requests_before_and_after_md5() {
     let (port, task) = support::server(|stream| {
         let addresses = support::mac(stream);
-        assert_eq!(support::mac(stream), addresses);
         let mut request = 5_i32.to_be_bytes().to_vec();
         let salt = [1, 2, 3, 4];
         request.extend(salt);

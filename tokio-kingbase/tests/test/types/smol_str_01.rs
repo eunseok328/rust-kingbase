@@ -3,6 +3,7 @@ use smol_str_01::SmolStr;
 use crate::types::test_type;
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_smol_str() {
     test_type(
         "VARCHAR",

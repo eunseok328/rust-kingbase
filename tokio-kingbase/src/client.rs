@@ -4,6 +4,7 @@ use crate::codec::{BackendMessages, FrontendMessage};
 use crate::config::{SslMode, SslNegotiation};
 use crate::connection::{Request, RequestMessages};
 use crate::copy_out::CopyOutStream;
+use crate::error::SqlState;
 #[cfg(feature = "runtime")]
 use crate::keepalive::KeepaliveConfig;
 use crate::query::RowStream;
@@ -14,8 +15,9 @@ use crate::tls::MakeTlsConnect;
 use crate::tls::TlsConnect;
 use crate::types::{Oid, ToSql, Type, TypeSystem};
 use crate::{
-    CancelToken, CopyInSink, Error, Row, SimpleQueryMessage, Statement, ToStatement, Transaction,
-    TransactionBuilder, copy_in, copy_out, prepare, query, simple_query, slice_iter,
+    CallParameterDirection, CancelToken, CopyInSink, Error, Row, SimpleQueryMessage, Statement,
+    ToStatement, Transaction, TransactionBuilder, copy_in, copy_out, prepare, query, simple_query,
+    slice_iter,
 };
 use bytes::{Buf, BytesMut};
 use fallible_iterator::FallibleIterator;
@@ -106,13 +108,18 @@ pub enum CompatibleMode {
 }
 
 impl CompatibleMode {
-    pub(crate) fn from_database_mode(mode: Option<&str>) -> CompatibleMode {
-        match mode.map(str::trim).filter(|mode| !mode.is_empty()) {
-            Some(mode) if mode.eq_ignore_ascii_case("oracle") => CompatibleMode::Oracle,
-            Some(mode) if mode.eq_ignore_ascii_case("mysql") => CompatibleMode::Mysql,
-            Some(mode) if mode.eq_ignore_ascii_case("sqlserver") => CompatibleMode::SqlServer,
-            Some(mode) if mode.eq_ignore_ascii_case("pg") => CompatibleMode::Pg,
-            _ => CompatibleMode::Pg,
+    pub(crate) fn from_database_mode(mode: &str) -> Option<CompatibleMode> {
+        let mode = mode.trim();
+        if mode.eq_ignore_ascii_case("oracle") {
+            Some(CompatibleMode::Oracle)
+        } else if mode.eq_ignore_ascii_case("mysql") {
+            Some(CompatibleMode::Mysql)
+        } else if mode.eq_ignore_ascii_case("sqlserver") {
+            Some(CompatibleMode::SqlServer)
+        } else if mode.eq_ignore_ascii_case("pg") {
+            Some(CompatibleMode::Pg)
+        } else {
+            None
         }
     }
 
@@ -126,8 +133,23 @@ impl CompatibleMode {
     }
 }
 
+/// The result of checking the compatibility mode during connection startup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CompatibleModeProbe {
+    /// The server reported a recognized mode.
+    Detected(CompatibleMode),
+    /// The server reported no mode or a blank value. Native Pg behavior is selected.
+    Missing,
+    /// The server reported an unrecognized value, preserved as received. Pg behavior is selected.
+    Unknown(String),
+    /// The server rejected the probe with this SQLSTATE. Pg behavior is selected.
+    Failed(SqlState),
+}
+
 pub struct InnerClient {
     sender: mpsc::UnboundedSender<Request>,
+    request_order: tokio::sync::Mutex<()>,
     cached_typeinfo: Mutex<CachedTypeInfo>,
 
     /// A buffer to use when writing out postgres commands.
@@ -138,13 +160,24 @@ pub struct InnerClient {
     /// These values are connection scoped, so they live beside the request
     /// sender and type cache rather than on `Connection`, which later type
     /// lookup code cannot conveniently access.
-    compatible_mode: Mutex<CompatibleMode>,
+    compatible_mode_probe: Mutex<CompatibleModeProbe>,
     kingbase_server_settings: Mutex<HashMap<String, String>>,
     sql_parse_settings: Arc<Mutex<SqlParseSettings>>,
 }
 
 impl InnerClient {
-    pub fn send(&self, messages: RequestMessages) -> Result<Responses, Error> {
+    pub(crate) async fn request_order(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.request_order.lock().await
+    }
+
+    pub async fn send(&self, messages: RequestMessages) -> Result<Responses, Error> {
+        let _order = self.request_order().await;
+        self.send_unordered(messages)
+    }
+
+    // Catalog and cleanup requests must be able to run while a CALL holds its
+    // submission place. A caller holding the guard may also submit that CALL.
+    pub(crate) fn send_unordered(&self, messages: RequestMessages) -> Result<Responses, Error> {
         let (sender, receiver) = mpsc::channel(1);
         let request = Request { messages, sender };
         self.sender
@@ -201,7 +234,14 @@ impl InnerClient {
     }
 
     pub fn compatible_mode(&self) -> CompatibleMode {
-        *self.compatible_mode.lock()
+        match *self.compatible_mode_probe.lock() {
+            CompatibleModeProbe::Detected(mode) => mode,
+            _ => CompatibleMode::Pg,
+        }
+    }
+
+    pub(crate) fn set_compatible_mode_probe_failure(&self, code: SqlState) {
+        *self.compatible_mode_probe.lock() = CompatibleModeProbe::Failed(code);
     }
 
     pub fn type_system(&self) -> TypeSystem {
@@ -217,12 +257,17 @@ impl InnerClient {
     }
 
     pub(crate) fn set_kingbase_server_settings(&self, settings: HashMap<String, String>) {
-        let mode = CompatibleMode::from_database_mode(
-            settings
-                .get("database_mode")
-                .map(std::string::String::as_str),
-        );
-        *self.compatible_mode.lock() = mode;
+        let probe = match settings
+            .get("database_mode")
+            .filter(|mode| !mode.trim().is_empty())
+        {
+            Some(mode) => match CompatibleMode::from_database_mode(mode) {
+                Some(mode) => CompatibleModeProbe::Detected(mode),
+                None => CompatibleModeProbe::Unknown(mode.clone()),
+            },
+            None => CompatibleModeProbe::Missing,
+        };
+        *self.compatible_mode_probe.lock() = probe;
         {
             let mut parse_settings = self.sql_parse_settings.lock();
             for (name, value) in &settings {
@@ -290,9 +335,10 @@ impl Client {
         Client {
             inner: Arc::new(InnerClient {
                 sender,
+                request_order: Default::default(),
                 cached_typeinfo: Default::default(),
                 buffer: Default::default(),
-                compatible_mode: Mutex::new(CompatibleMode::Pg),
+                compatible_mode_probe: Mutex::new(CompatibleModeProbe::Missing),
                 kingbase_server_settings: Default::default(),
                 sql_parse_settings,
             }),
@@ -312,6 +358,11 @@ impl Client {
     /// Returns the KingbaseES compatibility mode detected for this connection.
     pub fn compatible_mode(&self) -> CompatibleMode {
         self.inner.compatible_mode()
+    }
+
+    /// Returns the startup probe result, including the reason for a fallback to Pg.
+    pub fn compatible_mode_probe(&self) -> CompatibleModeProbe {
+        self.inner.compatible_mode_probe.lock().clone()
     }
 
     /// Returns the type system selected for this connection.
@@ -354,15 +405,28 @@ impl Client {
     /// names reuse a slot, and values follow the first occurrence of each distinct
     /// name. Declared local variables, system variables, and procedure argument
     /// labels are preserved.
+    /// Local variable names match case-insensitively from their declaration onward.
+    /// An external parameter with the same name as a later local declaration in
+    /// the same batch is ambiguous and returns an error. Use distinct names.
     /// Named EXEC input arguments use generated local variables because KES
     /// does not accept protocol slots directly after an argument label. Supply
     /// their types with `prepare_typed`, `query_typed`, or `execute_typed`.
+    /// Generated `sys.numeric` variables use precision 38 and scale 18. A value
+    /// that would lose precision is rejected before the call. For other numeric
+    /// ranges, use a local variable declared with the required precision and scale.
     /// OUTPUT arguments must use declared server-side variables.
     ///
-    /// For a standalone CALL with positional placeholders and a uniquely named
-    /// procedure, the driver obtains parameter directions from the server.
-    /// Bind a typed NULL for an OUT parameter and read the result using a query
-    /// method.
+    /// Automatic CALL direction probing applies in KingbaseES compatibility modes
+    /// to a standalone CALL with one placeholder per argument and a unique catalog
+    /// match for an unqualified or schema-qualified procedure. An unmatched or
+    /// ambiguous ordinary name or a different argument shape is sent without
+    /// inferred direction flags. For Oracle `schema.package.procedure` calls,
+    /// the driver looks up the public package signatures and requires a unique
+    /// match by argument count and known input type OIDs. A longer overload
+    /// with the same input prefix may accept defaults, so automatic probing
+    /// requires enough arguments to distinguish it. Use
+    /// [`Self::prepare_typed_with_directions`] to skip this lookup or supply
+    /// directions when the signature cannot be resolved automatically.
     ///
     /// Oracle and SQL Server modes leave question marks unchanged; they do not
     /// accept them as an additional driver parameter syntax. MySQL mode alone
@@ -387,6 +451,22 @@ impl Client {
         parameter_types: &[Type],
     ) -> Result<Statement, Error> {
         prepare::prepare(&self.inner, query, parameter_types).await
+    }
+
+    /// Prepares a KingbaseES call with explicit parameter directions and without
+    /// looking up its signature in `pg_proc`.
+    ///
+    /// Supply one direction per typed binding slot (`$1`, `$2`, and so on),
+    /// including `In` for input-only slots. Bind a typed null for each `Out` slot.
+    /// This also allows the caller to supply flags for Oracle package procedures.
+    pub async fn prepare_typed_with_directions(
+        &self,
+        query: &str,
+        parameter_types: &[Type],
+        directions: &[CallParameterDirection],
+    ) -> Result<Statement, Error> {
+        prepare::prepare_with_directions(&self.inner, query, parameter_types, Some(directions))
+            .await
     }
 
     /// Executes a statement, returning a vector of the resulting rows.
@@ -599,6 +679,27 @@ impl Client {
             .await
     }
 
+    /// Executes a typed KingbaseES call without probing `pg_proc`.
+    ///
+    /// Directions are specified per binding slot, as in
+    /// [`Self::prepare_typed_with_directions`]. The server determines the output columns.
+    pub async fn query_typed_with_directions(
+        &self,
+        query: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+        directions: &[CallParameterDirection],
+    ) -> Result<Vec<Row>, Error> {
+        query::query_typed_with_directions(
+            &self.inner,
+            query,
+            params.iter().map(|(value, ty)| (*value, ty.clone())),
+            Some(directions),
+        )
+        .await?
+        .try_collect()
+        .await
+    }
+
     /// Like `query_one`, but requires the types of query parameters to be explicitly specified.
     ///
     /// Compared to `query_one`, this method allows performing queries without three round trips (for
@@ -699,6 +800,7 @@ impl Client {
     /// # Ok(())
     /// # }
     /// ```
+    /// Rows may be buffered while the driver looks up previously unseen result types.
     pub async fn query_typed_raw<P, I>(&self, query: &str, params: I) -> Result<RowStream, Error>
     where
         P: BorrowToSql,
@@ -932,7 +1034,7 @@ impl Client {
         });
         let _ = self
             .inner()
-            .send(RequestMessages::Single(FrontendMessage::Raw(buf)));
+            .send_unordered(RequestMessages::Single(FrontendMessage::Raw(buf)));
     }
 
     #[doc(hidden)]

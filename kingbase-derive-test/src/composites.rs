@@ -1,9 +1,9 @@
 use crate::{test_type, test_type_asymmetric};
-use kingbase::{Client, NoTls};
 use kingbase_types::{FromSql, ToSql, WrongType};
 use std::error::Error;
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn defaults() {
     #[derive(FromSql, ToSql, Debug, PartialEq)]
     struct InventoryItem {
@@ -12,7 +12,7 @@ fn defaults() {
         price: Option<f64>,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.batch_execute(
         "CREATE TYPE pg_temp.\"InventoryItem\" AS (
             name TEXT,
@@ -45,6 +45,7 @@ fn defaults() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn name_overrides() {
     #[derive(FromSql, ToSql, Debug, PartialEq)]
     #[kingbase(name = "inventory_item")]
@@ -57,7 +58,7 @@ fn name_overrides() {
         _price: Option<f64>,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.batch_execute(
         "CREATE TYPE pg_temp.inventory_item AS (
             name TEXT,
@@ -90,6 +91,7 @@ fn name_overrides() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn rename_all_overrides() {
     #[derive(FromSql, ToSql, Debug, PartialEq)]
     #[kingbase(name = "inventory_item", rename_all = "SCREAMING_SNAKE_CASE")]
@@ -100,7 +102,7 @@ fn rename_all_overrides() {
         price: Option<f64>,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.batch_execute(
         "CREATE TYPE pg_temp.inventory_item AS (
             \"NAME\" TEXT,
@@ -133,6 +135,7 @@ fn rename_all_overrides() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn wrong_name() {
     #[derive(FromSql, ToSql, Debug, PartialEq)]
     struct InventoryItem {
@@ -141,7 +144,7 @@ fn wrong_name() {
         price: Option<f64>,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.batch_execute(
         "CREATE TYPE pg_temp.inventory_item AS (
             name TEXT,
@@ -164,6 +167,7 @@ fn wrong_name() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn extra_field() {
     #[derive(FromSql, ToSql, Debug, PartialEq)]
     #[kingbase(name = "inventory_item")]
@@ -174,7 +178,7 @@ fn extra_field() {
         foo: i32,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.batch_execute(
         "CREATE TYPE pg_temp.inventory_item AS (
             name TEXT,
@@ -198,6 +202,7 @@ fn extra_field() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn missing_field() {
     #[derive(FromSql, ToSql, Debug, PartialEq)]
     #[kingbase(name = "inventory_item")]
@@ -206,7 +211,7 @@ fn missing_field() {
         supplier_id: i32,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.batch_execute(
         "CREATE TYPE pg_temp.inventory_item AS (
             name TEXT,
@@ -228,6 +233,7 @@ fn missing_field() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn wrong_type() {
     #[derive(FromSql, ToSql, Debug, PartialEq)]
     #[kingbase(name = "inventory_item")]
@@ -237,7 +243,7 @@ fn wrong_type() {
         price: i32,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.batch_execute(
         "CREATE TYPE pg_temp.inventory_item AS (
             name TEXT,
@@ -260,6 +266,7 @@ fn wrong_type() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn raw_ident_field() {
     #[derive(FromSql, ToSql, Debug, PartialEq)]
     #[kingbase(name = "inventory_item")]
@@ -267,7 +274,7 @@ fn raw_ident_field() {
         r#type: String,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.batch_execute(
         "CREATE TYPE pg_temp.inventory_item AS (
             type TEXT
@@ -283,6 +290,7 @@ fn raw_ident_field() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn generics() {
     #[derive(FromSql, Debug, PartialEq)]
     struct InventoryItem<T: Clone, U>
@@ -310,7 +318,7 @@ fn generics() {
     const SUPPLIER_ID: i32 = 100;
     const PRICE: f64 = 15.50;
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.batch_execute(
         "CREATE TYPE pg_temp.\"InventoryItem\" AS (
             name TEXT,

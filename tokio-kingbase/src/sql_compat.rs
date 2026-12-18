@@ -12,6 +12,8 @@ pub(crate) struct SqlParseSettings {
     standard_conforming_strings: bool,
     enable_backquote: bool,
     enable_unpaired_comment: bool,
+    mysql_ansi_quotes: bool,
+    mysql_no_backslash_escapes: bool,
 }
 
 impl Default for SqlParseSettings {
@@ -20,11 +22,17 @@ impl Default for SqlParseSettings {
             standard_conforming_strings: true,
             enable_backquote: false,
             enable_unpaired_comment: false,
+            mysql_ansi_quotes: false,
+            mysql_no_backslash_escapes: false,
         }
     }
 }
 
 impl SqlParseSettings {
+    pub(crate) fn backquote_identifiers(self, mode: CompatibleMode) -> bool {
+        mode == CompatibleMode::Mysql || (mode == CompatibleMode::Oracle && self.enable_backquote)
+    }
+
     pub(crate) fn unpaired_comments(self, mode: CompatibleMode) -> bool {
         mode != CompatibleMode::SqlServer && self.enable_unpaired_comment
     }
@@ -47,6 +55,14 @@ impl SqlParseSettings {
             }
             "enable_unpaired_comment" => {
                 self.enable_unpaired_comment = value.eq_ignore_ascii_case("on");
+            }
+            "sql_mode" => {
+                let mut modes = value.split(',').map(str::trim);
+                self.mysql_ansi_quotes = modes.clone().any(|mode| {
+                    mode.eq_ignore_ascii_case("ANSI_QUOTES") || mode.eq_ignore_ascii_case("ANSI")
+                });
+                self.mysql_no_backslash_escapes =
+                    modes.any(|mode| mode.eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES"));
             }
             _ => {}
         }
@@ -80,7 +96,7 @@ pub(crate) fn rewrite_query<'a>(
     let declared = if mode == CompatibleMode::SqlServer {
         sqlserver_declared_names(&tokens)
     } else {
-        HashSet::new()
+        HashMap::new()
     };
     // Reserve explicit PostgreSQL slots so mixed syntax never aliases them.
     let mut used = tokens
@@ -95,18 +111,20 @@ pub(crate) fn rewrite_query<'a>(
     let mut output = None::<String>;
     let mut last = 0;
     let mut exec_ranges = if mode == CompatibleMode::SqlServer {
-        sqlserver_exec_ranges(&tokens)
+        sqlserver_exec_statements(&tokens)
     } else {
         Vec::new()
     }
     .into_iter()
+    .map(|statement| statement.call)
     .peekable();
 
     for (index, token) in tokens.iter().enumerate() {
         let slot = match token.kind {
             TokenKind::Named(name) if mode == CompatibleMode::SqlServer => {
                 let variable_name = name.to_lowercase();
-                if declared.contains(&variable_name) {
+                let declaration = declared.get(&variable_name).copied();
+                if declaration.is_some_and(|declaration| declaration <= index) {
                     continue;
                 }
                 let next_kind = tokens.get(index + 1).map(|next| next.kind);
@@ -120,6 +138,19 @@ pub(crate) fn rewrite_query<'a>(
                 {
                     // EXEC proc @argument = @external: the label is not a bind.
                     continue;
+                }
+                if let Some(declaration) = declaration {
+                    let line = query.as_bytes()[..tokens[declaration].start]
+                        .iter()
+                        .filter(|&&byte| byte == b'\n')
+                        .count()
+                        + 1;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "ambiguous SQL Server variable @{name}: used as a bind parameter before a local declaration on line {line}; use distinct names"
+                        ),
+                    ));
                 }
                 if matches!(
                     next_kind,
@@ -198,11 +229,11 @@ pub(crate) fn rewrite_query<'a>(
     let mut output = String::new();
     let mut last = 0;
 
-    for range in sqlserver_exec_ranges(&tokens) {
-        let token = &tokens[range.start];
-        let end = range.end;
+    for statement in sqlserver_exec_statements(&tokens) {
+        let statement_start = tokens[statement.start].start;
+        let end = statement.call.end;
         let mut arguments = Vec::new();
-        for position in range.start + 1..end.saturating_sub(2) {
+        for position in statement.call.start + 1..end.saturating_sub(2) {
             if let (TokenKind::Named(_), TokenKind::Equals, TokenKind::Explicit(slot)) = (
                 &tokens[position].kind,
                 &tokens[position + 1].kind,
@@ -223,7 +254,7 @@ pub(crate) fn rewrite_query<'a>(
         }
 
         let statement_end = tokens.get(end).map_or(rewritten.len(), |token| token.start);
-        output.push_str(&rewritten[last..token.start]);
+        output.push_str(&rewritten[last..statement_start]);
         output.push_str("BEGIN\n");
         let mut variables = HashMap::new();
         for &(_, slot) in &arguments {
@@ -247,9 +278,15 @@ pub(crate) fn rewrite_query<'a>(
                 "DECLARE {variable} {} = ${slot};\n",
                 sqlserver_exec_variable_type(type_)?,
             ));
+            if *type_ == Type::SQLSERVER_SYS_NUMERIC {
+                output.push_str(&format!(
+                    "IF CAST({variable} AS \"pg_catalog\".\"numeric\") <> CAST(${slot} AS \"pg_catalog\".\"numeric\")\n\
+                     THROW 50000, 'Named EXEC numeric argument would lose precision; bind through an explicitly declared numeric variable', 1;\n"
+                ));
+            }
             variables.insert(slot, variable);
         }
-        let mut previous = token.start;
+        let mut previous = statement_start;
         for (position, slot) in arguments {
             let argument = &tokens[position];
             output.push_str(&rewritten[previous..argument.start]);
@@ -271,6 +308,11 @@ pub(crate) fn rewrite_query<'a>(
 
 #[cfg_attr(test, allow(dead_code))]
 fn sqlserver_exec_variable_type(type_: &Type) -> io::Result<String> {
+    if *type_ == Type::SQLSERVER_SYS_NUMERIC {
+        // Keep the original type for procedure resolution. An omitted scale
+        // defaults to zero, and the parameter's OID carries no modifier.
+        return Ok("\"sys\".\"numeric\"(38,18)".into());
+    }
     // ParameterDescription does not carry a fixed-length type's modifier.
     // Guessing it here can truncate/pad values or change overload selection.
     if type_.schema() == "sys"
@@ -303,9 +345,16 @@ fn sqlserver_exec_variable_type(type_: &Type) -> io::Result<String> {
     }
 }
 
-fn sqlserver_exec_ranges(tokens: &[Token<'_>]) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    let mut start = None;
+struct SqlServerExecStatement {
+    start: usize,
+    call: Range<usize>,
+}
+
+fn sqlserver_exec_statements(tokens: &[Token<'_>]) -> Vec<SqlServerExecStatement> {
+    let mut statements = Vec::new();
+    let mut active: Option<SqlServerExecStatement> = None;
+    let mut insert_start = None;
+    let mut cte_start = None;
     let mut depth = 0_usize;
 
     for (index, token) in tokens.iter().enumerate() {
@@ -315,33 +364,55 @@ fn sqlserver_exec_ranges(tokens: &[Token<'_>]) -> Vec<Range<usize>> {
             TokenKind::LeftParen => depth += 1,
             TokenKind::RightParen => depth = depth.saturating_sub(1),
             TokenKind::Semicolon if depth == 0 => {
-                if let Some(start) = start.take() {
-                    ranges.push(start..index);
+                if let Some(mut exec) = active.take() {
+                    exec.call.end = index;
+                    statements.push(exec);
                 }
+                insert_start = None;
+                cte_start = None;
             }
             TokenKind::Word(word)
                 if depth == 0
                     && !matches!(previous, Some(TokenKind::Dot))
                     && !matches!(next, Some(TokenKind::Dot)) =>
             {
-                if is_sqlserver_exec_boundary(word) {
-                    if let Some(start) = start.take() {
-                        ranges.push(start..index);
+                let starts_cte = word.eq_ignore_ascii_case("WITH")
+                    && matches!(next, Some(TokenKind::Word(_) | TokenKind::Opaque))
+                    && tokens.get(index + 2).is_some_and(|token| match token.kind {
+                        TokenKind::LeftParen => true,
+                        TokenKind::Word(word) => word.eq_ignore_ascii_case("AS"),
+                        _ => false,
+                    });
+                if starts_cte || is_sqlserver_exec_boundary(word) {
+                    if let Some(mut exec) = active.take() {
+                        exec.call.end = index;
+                        statements.push(exec);
                     }
-                }
-                if (word.eq_ignore_ascii_case("EXEC") || word.eq_ignore_ascii_case("EXECUTE"))
-                    && sqlserver_exec_has_procedure_target(previous, next)
-                {
-                    start = Some(index);
+                    if (word.eq_ignore_ascii_case("EXEC") || word.eq_ignore_ascii_case("EXECUTE"))
+                        && sqlserver_exec_has_procedure_target(previous, next)
+                    {
+                        // INSERT and its EXEC source must stay in the same block.
+                        active = Some(SqlServerExecStatement {
+                            start: insert_start.unwrap_or(index),
+                            call: index..tokens.len(),
+                        });
+                    }
+                    insert_start = word
+                        .eq_ignore_ascii_case("INSERT")
+                        .then_some(cte_start.unwrap_or(index));
+                    cte_start = starts_cte.then_some(index);
+                } else if word.eq_ignore_ascii_case("VALUES") {
+                    // A VALUES source completes the INSERT before any later EXEC.
+                    insert_start = None;
                 }
             }
             _ => {}
         }
     }
-    if let Some(start) = start {
-        ranges.push(start..tokens.len());
+    if let Some(exec) = active {
+        statements.push(exec);
     }
-    ranges
+    statements
 }
 
 fn sqlserver_exec_has_procedure_target(
@@ -385,19 +456,7 @@ fn sqlserver_exec_has_procedure_target(
 fn is_sqlserver_exec_boundary(word: &str) -> bool {
     is_sqlserver_statement_start(word)
         || [
-            "END",
-            "ELSE",
-            "DECLARE",
-            "IF",
-            "WHILE",
-            "RETURN",
-            "PRINT",
-            "THROW",
-            "RAISERROR",
-            "BREAK",
-            "CONTINUE",
-            "GOTO",
-            "WAITFOR",
+            "END", "ELSE", "DECLARE", "IF", "WHILE", "RETURN", "BREAK", "CONTINUE", "GOTO",
         ]
         .iter()
         .any(|keyword| word.eq_ignore_ascii_case(keyword))
@@ -430,8 +489,7 @@ struct Token<'a> {
 
 fn tokens(mode: CompatibleMode, settings: SqlParseSettings, query: &str) -> Vec<Token<'_>> {
     let bytes = query.as_bytes();
-    let backquote_identifiers = mode == CompatibleMode::Mysql
-        || (mode == CompatibleMode::Oracle && settings.enable_backquote);
+    let backquote_identifiers = settings.backquote_identifiers(mode);
     // SQL Server keeps block comments nested even when this setting is on.
     let enable_unpaired_comment = settings.unpaired_comments(mode);
     let mut tokens = Vec::new();
@@ -457,11 +515,15 @@ fn tokens(mode: CompatibleMode, settings: SqlParseSettings, query: &str) -> Vec<
         }
         let kind = match bytes[i] {
             b'e' | b'E' if bytes.get(i + 1) == Some(&b'\'') => {
-                i = skip_single_quote(bytes, i + 1, true);
+                i = skip_string_literal(bytes, i + 1, b'\'', true);
                 TokenKind::Opaque
             }
             b'\'' => {
-                i = skip_single_quote(bytes, i, !settings.standard_conforming_strings);
+                i = skip_string_literal(bytes, i, b'\'', !settings.standard_conforming_strings);
+                TokenKind::Opaque
+            }
+            b'"' if mode == CompatibleMode::Mysql && !settings.mysql_ansi_quotes => {
+                i = skip_string_literal(bytes, i, b'"', !settings.mysql_no_backslash_escapes);
                 TokenKind::Opaque
             }
             b'"' => {
@@ -482,9 +544,7 @@ fn tokens(mode: CompatibleMode, settings: SqlParseSettings, query: &str) -> Vec<
                 continue;
             }
             b'#' if mode == CompatibleMode::Mysql => {
-                // KES gives multi-character operators such as #>, #>> and #-
-                // priority over hash comments. Keep their contents intact and
-                // continue scanning for parameters after the operator.
+                // Only known JSON operators take priority over hash comments.
                 i = mysql_hash_operator_end(bytes, i)
                     .unwrap_or_else(|| skip_line_comment(bytes, i));
                 continue;
@@ -666,24 +726,38 @@ fn oracle_reuses_parameter_names(query: &str, tokens: &[Token<'_>]) -> bool {
     false
 }
 
-fn sqlserver_declared_names(tokens: &[Token<'_>]) -> HashSet<String> {
-    let mut declared = HashSet::new();
+fn sqlserver_declared_names(tokens: &[Token<'_>]) -> HashMap<String, usize> {
+    let mut declared = HashMap::new();
     for (index, token) in tokens.iter().enumerate() {
-        if !matches!(token.kind, TokenKind::Word(word) if word.eq_ignore_ascii_case("DECLARE")) {
+        if !matches!(token.kind, TokenKind::Word(word) if word.eq_ignore_ascii_case("DECLARE"))
+            || !tokens
+                .get(index + 1)
+                .is_some_and(|next| matches!(next.kind, TokenKind::Named(_)))
+        {
             continue;
         }
         let mut expect_name = true;
         let mut depth = 0_usize;
-        for token in &tokens[index + 1..] {
-            if depth == 0
-                && (matches!(token.kind, TokenKind::Semicolon)
-                    || matches!(token.kind, TokenKind::Word(word) if is_sqlserver_statement_start(word)))
-            {
-                break;
+        for (position, token) in tokens.iter().enumerate().skip(index + 1) {
+            if depth == 0 {
+                let starts_statement = match token.kind {
+                    TokenKind::Semicolon => true,
+                    TokenKind::Word(word) => {
+                        is_sqlserver_statement_start(word)
+                            && !matches!(tokens[position - 1].kind, TokenKind::Dot)
+                            && !tokens
+                                .get(position + 1)
+                                .is_some_and(|next| matches!(next.kind, TokenKind::Dot))
+                    }
+                    _ => false,
+                };
+                if starts_statement {
+                    break;
+                }
             }
             if expect_name {
                 if let TokenKind::Named(name) = token.kind {
-                    declared.insert(name.to_lowercase());
+                    declared.entry(name.to_lowercase()).or_insert(position);
                 }
                 expect_name = false;
             }
@@ -700,7 +774,20 @@ fn sqlserver_declared_names(tokens: &[Token<'_>]) -> HashSet<String> {
 
 fn is_sqlserver_statement_start(word: &str) -> bool {
     [
-        "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "EXEC", "EXECUTE", "SET", "BEGIN",
+        "SELECT",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "EXEC",
+        "EXECUTE",
+        "SET",
+        "BEGIN",
+        "THROW",
+        "RAISERROR",
+        "PRINT",
+        "WAITFOR",
+        "USE",
     ]
     .iter()
     .any(|keyword| word.eq_ignore_ascii_case(keyword))
@@ -757,13 +844,13 @@ fn ascii_digits_end(bytes: &[u8], start: usize) -> usize {
     end
 }
 
-fn skip_single_quote(bytes: &[u8], start: usize, backslash_escapes: bool) -> usize {
+fn skip_string_literal(bytes: &[u8], start: usize, quote: u8, backslash_escapes: bool) -> usize {
     let mut i = start + 1;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' if backslash_escapes => i = (i + 2).min(bytes.len()),
-            b'\'' if bytes.get(i + 1) == Some(&b'\'') => i += 2,
-            b'\'' => return i + 1,
+            byte if byte == quote && bytes.get(i + 1) == Some(&quote) => i += 2,
+            byte if byte == quote => return i + 1,
             _ => i += 1,
         }
     }
@@ -793,19 +880,7 @@ fn skip_oracle_q_quote(query: &str, start: usize) -> Option<usize> {
 }
 
 pub(crate) fn skip_quoted_identifier(bytes: &[u8], start: usize, quote: u8) -> usize {
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == quote {
-            if bytes.get(i + 1) == Some(&quote) {
-                i += 2;
-            } else {
-                return i + 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    bytes.len()
+    skip_string_literal(bytes, start, quote, false)
 }
 
 fn skip_sqlserver_bracket(bytes: &[u8], start: usize) -> usize {
@@ -825,33 +900,12 @@ fn skip_sqlserver_bracket(bytes: &[u8], start: usize) -> usize {
 }
 
 pub(crate) fn mysql_hash_operator_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut end = start + 1;
-    while let Some(byte) = bytes.get(end) {
-        if !matches!(
-            byte,
-            b'+' | b'-'
-                | b'*'
-                | b'/'
-                | b'<'
-                | b'>'
-                | b'='
-                | b'~'
-                | b'!'
-                | b'@'
-                | b'#'
-                | b'%'
-                | b'^'
-                | b'&'
-                | b'|'
-                | b'?'
-        ) || bytes[end..].starts_with(b"--")
-            || bytes[end..].starts_with(b"/*")
-        {
-            break;
-        }
-        end += 1;
+    match &bytes[start..] {
+        [b'#', b'-', b'-', ..] => None,
+        [b'#', b'>', b'>', ..] => Some(start + 3),
+        [b'#', b'>' | b'-', ..] => Some(start + 2),
+        _ => None,
     }
-    (end > start + 1).then_some(end)
 }
 
 pub(crate) fn skip_line_comment(bytes: &[u8], start: usize) -> usize {

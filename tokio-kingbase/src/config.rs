@@ -12,7 +12,7 @@ use crate::keepalive::KeepaliveConfig;
 #[cfg(feature = "runtime")]
 use crate::tls::MakeTlsConnect;
 use crate::tls::TlsConnect;
-use crate::{Client, Connection, Error};
+use crate::{Client, CompatibleMode, Connection, Error};
 use std::borrow::Cow;
 #[cfg(unix)]
 use std::ffi::OsStr;
@@ -26,6 +26,8 @@ use std::str::FromStr;
 use std::time::Duration;
 use std::{error, fmt, iter, mem};
 use tokio::io::{AsyncRead, AsyncWrite};
+
+pub(crate) const DEFAULT_PORT: u16 = 54321;
 
 /// Properties required of a session.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -114,7 +116,8 @@ pub enum Host {
 /// * `password` - The password to authenticate with.
 /// * `kingbase_client_cert` - Path to a PEM or DER client certificate for KingbaseES RSA `kcert` authentication.
 ///     Requires the `with-kingbase-cert` feature. This is separate from TLS client authentication.
-/// * `kingbase_client_key` - Path to the RSA private key (PEM/DER, including PKCS#8) or a PKCS#12 (`.p12`/`.pfx`) bundle.
+/// * `kingbase_client_key` - Path to the RSA private key (PEM/DER, including PKCS#8) or a PKCS#12 bundle.
+///   A PKCS#12 bundle is detected by its contents and does not require a filename extension.
 ///     A PKCS#12 bundle can supply both the certificate and key.
 /// * `kingbase_client_key_password` - Password for the private key or PKCS#12 bundle, separate from `password`.
 ///     The database password is additionally required for `kcert_scram`.
@@ -150,7 +153,7 @@ pub enum Host {
 ///             The value for `host` is ignored unless the authentication method requires it,
 ///             in which case it will be used as the host name.
 /// * `port` - The port to connect to. Multiple ports can be specified, separated by commas. The number of ports must be
-///     either 1, in which case it will be used for all hosts, or the same as the number of hosts. Defaults to 5432 if
+///     either 1, in which case it will be used for all hosts, or the same as the number of hosts. Defaults to 54321 if
 ///     omitted or the empty string.
 /// * `connect_timeout` - The time limit in seconds applied to each socket-level connection attempt. Note that hostnames
 ///     can resolve to multiple IP addresses, and this limit is applied to each address. Defaults to no timeout.
@@ -168,6 +171,7 @@ pub enum Host {
 /// * `target_session_attrs` - Specifies requirements of the session. If set to `read-write`, the client will check that
 ///     the `transaction_read_write` session parameter is set to `on`. This can be used to connect to the primary server
 ///     in a database cluster as opposed to the secondary read-only mirrors. Defaults to `all`.
+/// * `expected_compatible_mode` - Require `pg`, `oracle`, `mysql`, or `sqlserver` before returning the client.
 /// * `channel_binding` - Controls usage of channel binding in the authentication process. If set to `disable`, channel
 ///     binding will not be used. If set to `prefer`, channel binding will be used if available, but not used otherwise.
 ///     If set to `require`, the authentication process will fail if channel binding is not used. Defaults to `prefer`.
@@ -181,24 +185,24 @@ pub enum Host {
 /// ## Examples
 ///
 /// ```not_rust
-/// host=localhost user=postgres connect_timeout=10 keepalives=0
+/// host=localhost user=system connect_timeout=10 keepalives=0
 /// ```
 ///
 /// ```not_rust
-/// host=/var/run/postgresql,localhost port=1234 user=postgres password='password with spaces'
+/// host=/var/run/kingbase,localhost port=1234 user=system password='password with spaces'
 /// ```
 ///
 /// ```not_rust
-/// host=host1,host2,host3 port=1234,,5678 hostaddr=127.0.0.1,127.0.0.2,127.0.0.3 user=postgres target_session_attrs=read-write
+/// host=host1,host2,host3 port=1234,,5678 hostaddr=127.0.0.1,127.0.0.2,127.0.0.3 user=system target_session_attrs=read-write
 /// ```
 ///
 /// ```not_rust
-/// host=host1,host2,host3 port=1234,,5678 user=postgres target_session_attrs=read-write
+/// host=host1,host2,host3 port=1234,,5678 user=system target_session_attrs=read-write
 /// ```
 ///
 /// # Url
 ///
-/// This format resembles a URL with a scheme of either `postgres://` or `postgresql://`. All components are optional,
+/// This format resembles a URL with the `kingbase://` scheme. All components are optional,
 /// and the format accepts query parameters for all of the key-value pairs described in the section above. Multiple
 /// host/port pairs can be comma-separated. Unix socket paths in the host section of the URL should be percent-encoded,
 /// as the path component of the URL specifies the database name.
@@ -206,19 +210,19 @@ pub enum Host {
 /// ## Examples
 ///
 /// ```not_rust
-/// postgresql://user@localhost
+/// kingbase://user@localhost
 /// ```
 ///
 /// ```not_rust
-/// postgresql://user:password@%2Fvar%2Frun%2Fpostgresql/mydb?connect_timeout=10
+/// kingbase://user:password@%2Fvar%2Frun%2Fkingbase/mydb?connect_timeout=10
 /// ```
 ///
 /// ```not_rust
-/// postgresql://user@host1:1234,host2,host3:5678?target_session_attrs=read-write
+/// kingbase://user@host1:1234,host2,host3:5678?target_session_attrs=read-write
 /// ```
 ///
 /// ```not_rust
-/// postgresql:///mydb?user=user&host=/var/run/postgresql
+/// kingbase:///mydb?user=user&host=/var/run/kingbase
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
@@ -241,6 +245,7 @@ pub struct Config {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) keepalive_config: KeepaliveConfig,
     pub(crate) target_session_attrs: TargetSessionAttrs,
+    pub(crate) expected_compatible_mode: Option<CompatibleMode>,
     pub(crate) channel_binding: ChannelBinding,
     pub(crate) load_balance_hosts: LoadBalanceHosts,
 }
@@ -278,6 +283,7 @@ impl Config {
                 retries: None,
             },
             target_session_attrs: TargetSessionAttrs::Any,
+            expected_compatible_mode: None,
             channel_binding: ChannelBinding::Prefer,
             load_balance_hosts: LoadBalanceHosts::Disable,
         }
@@ -470,7 +476,7 @@ impl Config {
     /// Adds a port to the configuration.
     ///
     /// Multiple ports can be specified by calling this method multiple times. There must either be no ports, in which
-    /// case the default of 5432 is used, a single port, in which it is used for all hosts, or the same number of ports
+    /// case the default of 54321 is used, a single port, in which it is used for all hosts, or the same number of ports
     /// as hosts.
     pub fn port(&mut self, port: u16) -> &mut Config {
         self.port.push(port);
@@ -590,6 +596,20 @@ impl Config {
         self.target_session_attrs
     }
 
+    /// Requires the specified compatibility mode at connection startup.
+    ///
+    /// Plain PostgreSQL without a reported mode satisfies `CompatibleMode::Pg`.
+    /// A failed probe or an unrecognized mode causes the connection attempt to fail.
+    pub fn expected_compatible_mode(&mut self, mode: CompatibleMode) -> &mut Config {
+        self.expected_compatible_mode = Some(mode);
+        self
+    }
+
+    /// Returns the compatibility mode required by this configuration, if set.
+    pub fn get_expected_compatible_mode(&self) -> Option<CompatibleMode> {
+        self.expected_compatible_mode
+    }
+
     /// Sets the channel binding behavior.
     ///
     /// Defaults to `prefer`.
@@ -642,6 +662,12 @@ impl Config {
             "application_name" => {
                 self.application_name(value);
             }
+            "expected_compatible_mode" => {
+                let mode = CompatibleMode::from_database_mode(value).ok_or_else(|| {
+                    Error::config_parse(Box::new(InvalidValue("expected_compatible_mode")))
+                })?;
+                self.expected_compatible_mode(mode);
+            }
             "sslmode" => {
                 let mode = match value {
                     "disable" => SslMode::Disable,
@@ -679,7 +705,7 @@ impl Config {
             "port" => {
                 for port in value.split(',') {
                     let port = if port.is_empty() {
-                        5432
+                        DEFAULT_PORT
                     } else {
                         port.parse()
                             .map_err(|_| Error::config_parse(Box::new(InvalidValue("port"))))?
@@ -865,6 +891,7 @@ impl fmt::Debug for Config {
 
         config_dbg
             .field("target_session_attrs", &self.target_session_attrs)
+            .field("expected_compatible_mode", &self.expected_compatible_mode)
             .field("channel_binding", &self.channel_binding)
             .field("load_balance_hosts", &self.load_balance_hosts)
             .finish()
@@ -1153,8 +1180,12 @@ impl<'a> UrlParser<'a> {
             };
 
             self.host_param(host)?;
-            let port = self.decode(port.unwrap_or("5432"))?;
-            self.config.param("port", &port)?;
+            if let Some(port) = port {
+                let port = self.decode(port)?;
+                self.config.param("port", &port)?;
+            } else {
+                self.config.port(DEFAULT_PORT);
+            }
         }
 
         Ok(())
@@ -1244,10 +1275,10 @@ mod tests {
 
     #[test]
     fn test_simple_parsing() {
-        let s = "user=pass_user dbname=postgres host=host1,host2 hostaddr=127.0.0.1,127.0.0.2 port=26257";
+        let s = "user=fixture_user dbname=fixture_db host=host1,host2 hostaddr=127.0.0.1,127.0.0.2 port=26257";
         let config = s.parse::<Config>().unwrap();
-        assert_eq!(Some("pass_user"), config.get_user());
-        assert_eq!(Some("postgres"), config.get_dbname());
+        assert_eq!(Some("fixture_user"), config.get_user());
+        assert_eq!(Some("fixture_db"), config.get_dbname());
         assert_eq!(
             [
                 Host::Tcp("host1".to_string()),
@@ -1269,7 +1300,7 @@ mod tests {
 
     #[test]
     fn test_invalid_hostaddr_parsing() {
-        let s = "user=pass_user dbname=postgres host=host1 hostaddr=127.0.0 port=26257";
+        let s = "user=fixture_user dbname=fixture_db host=host1 hostaddr=127.0.0 port=26257";
         s.parse::<Config>().err().unwrap();
     }
 }
