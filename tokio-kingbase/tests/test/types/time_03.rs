@@ -13,6 +13,7 @@ use crate::types::test_type;
 // https://github.com/time-rs/time/issues/226
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_primitive_date_time_params() {
     fn make_check(time: &str) -> (Option<PrimitiveDateTime>, &str) {
         let format =
@@ -32,6 +33,7 @@ async fn test_primitive_date_time_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_with_special_primitive_date_time_params() {
     fn make_check(time: &str) -> (Timestamp<PrimitiveDateTime>, &str) {
         let format =
@@ -55,6 +57,7 @@ async fn test_with_special_primitive_date_time_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_offset_date_time_params() {
     fn make_check(time: &str) -> (Option<OffsetDateTime>, &str) {
         let format =
@@ -74,6 +77,7 @@ async fn test_offset_date_time_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_with_special_offset_date_time_params() {
     fn make_check(time: &str) -> (Timestamp<OffsetDateTime>, &str) {
         let format =
@@ -97,6 +101,7 @@ async fn test_with_special_offset_date_time_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_date_params() {
     fn make_check(date: &str) -> (Option<time_03::Date>, &str) {
         let format = format_description::parse("'[year]-[month]-[day]'").unwrap();
@@ -115,6 +120,7 @@ async fn test_date_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_with_special_date_params() {
     fn make_check(date: &str) -> (Date<time_03::Date>, &str) {
         let format = format_description::parse("'[year]-[month]-[day]'").unwrap();
@@ -137,6 +143,7 @@ async fn test_with_special_date_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_time_params() {
     fn make_check(time: &str) -> (Option<time_03::Time>, &str) {
         let format = format_description::parse("'[hour]:[minute]:[second]'").unwrap();
@@ -155,6 +162,7 @@ async fn test_time_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_special_params_without_wrapper() {
     async fn assert_overflows<T>(client: &mut Client, val: &str, sql_type: &str)
     where
@@ -169,7 +177,7 @@ async fn test_special_params_without_wrapper() {
         assert_eq!(err.to_string(), "error deserializing column 0");
     }
 
-    let mut client = crate::connect("user=postgres").await;
+    let mut client = crate::connect().await;
 
     assert_overflows::<OffsetDateTime>(&mut client, "'-infinity'", "timestamptz").await;
     assert_overflows::<OffsetDateTime>(&mut client, "'infinity'", "timestamptz").await;

@@ -1,11 +1,10 @@
 [package]
 name = "kingbase-native-tls"
-version = "0.5.3"
-authors = ["Steven Fackler <sfackler@gmail.com>"]
+version.workspace = true
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "TLS support for tokio-kingbase via native-tls"
-repository = "https://github.com/eunseok328/rust-kingbase"
+repository.workspace = true
 readme = "../README.md"
 rust-version = "1.85"
 
@@ -18,9 +17,9 @@ vendored-openssl = ["tokio-native-tls/vendored", "native-tls/vendored"]
 native-tls = { version = "0.2", features = ["alpn"] }
 tokio = "1.0"
 tokio-native-tls = "0.3"
-tokio-kingbase = { version = "0.7.14", path = "../tokio-kingbase", default-features = false }
+tokio-kingbase = { workspace = true }
 
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1.0", features = ["macros", "net", "rt"] }
-kingbase = { version = "0.19.8", path = "../kingbase" }
+kingbase = { workspace = true }

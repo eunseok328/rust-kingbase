@@ -3,6 +3,7 @@ use geo_types_06::{Coordinate, LineString, Point, Rect};
 use crate::types::test_type;
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_point_params() {
     test_type(
         "POINT",
@@ -16,6 +17,7 @@ async fn test_point_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_box_params() {
     test_type(
         "BOX",
@@ -37,6 +39,7 @@ async fn test_box_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_path_params() {
     let points = vec![
         Coordinate { x: 0., y: 0. },

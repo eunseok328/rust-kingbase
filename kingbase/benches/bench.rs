@@ -4,7 +4,11 @@ use kingbase::{Client, NoTls};
 // spawned: 249us 252us 255us
 // local: 214us 216us 219us
 fn query_prepared(c: &mut Criterion) {
-    let mut client = Client::connect("host=localhost port=5433 user=postgres", NoTls).unwrap();
+    let Ok(url) = std::env::var("KINGBASE_TEST_URL") else {
+        eprintln!("Skipping database benchmark. Set KINGBASE_TEST_URL to run it.");
+        return;
+    };
+    let mut client = Client::connect(&url, NoTls).unwrap();
 
     let stmt = client.prepare("SELECT $1::INT8").unwrap();
 

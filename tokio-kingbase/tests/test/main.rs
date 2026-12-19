@@ -11,6 +11,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::time;
+use tokio_kingbase::config::{ChannelBinding, Host};
 use tokio_kingbase::error::SqlState;
 use tokio_kingbase::tls::{NoTls, NoTlsStream};
 use tokio_kingbase::types::{Kind, Type};
@@ -18,6 +19,7 @@ use tokio_kingbase::{
     AsyncMessage, Client, Config, Connection, Error, IsolationLevel, SimpleQueryMessage,
 };
 
+mod authentication;
 mod binary_copy;
 mod kingbase;
 mod parse;
@@ -54,17 +56,39 @@ impl<F: Future> Future for Cancellable<F> {
     }
 }
 
-async fn connect_raw(s: &str) -> Result<(Client, Connection<TcpStream, NoTlsStream>), Error> {
-    let socket = TcpStream::connect("127.0.0.1:5433").await.unwrap();
-    let config = s.parse::<Config>().unwrap();
-    config.connect_raw(socket, NoTls).await
+fn test_config() -> Config {
+    std::env::var("KINGBASE_TEST_URL")
+        .expect("set KINGBASE_TEST_URL to a KingbaseES test database")
+        .parse()
+        .expect("invalid KINGBASE_TEST_URL")
 }
 
-async fn connect(s: &str) -> Client {
-    let (client, connection) = connect_raw(s).await.unwrap();
+async fn test_socket(config: &Config) -> TcpStream {
+    let port = config.get_ports().first().copied().unwrap_or(54321);
+    if let Some(addr) = config.get_hostaddrs().first() {
+        TcpStream::connect((*addr, port)).await.unwrap()
+    } else if let Some(Host::Tcp(host)) = config.get_hosts().first() {
+        TcpStream::connect((host.as_str(), port)).await.unwrap()
+    } else {
+        panic!("the test URL must specify a TCP host or hostaddr");
+    }
+}
+
+async fn connect_raw(
+    config: &Config,
+) -> Result<(Client, Connection<TcpStream, NoTlsStream>), Error> {
+    config.connect_raw(test_socket(config).await, NoTls).await
+}
+
+async fn connect_config(config: &Config) -> Client {
+    let (client, connection) = connect_raw(config).await.unwrap();
     let connection = connection.map(|r| r.unwrap());
     tokio::spawn(connection);
     client
+}
+
+async fn connect() -> Client {
+    connect_config(&test_config()).await
 }
 
 async fn current_transaction_id(client: &Client) -> i64 {
@@ -82,96 +106,37 @@ async fn in_transaction(client: &Client) -> bool {
 }
 
 #[tokio::test]
-async fn plain_password_missing() {
-    connect_raw("user=pass_user dbname=postgres")
-        .await
-        .err()
-        .unwrap();
-}
-
-#[tokio::test]
-async fn plain_password_wrong() {
-    match connect_raw("user=pass_user password=foo dbname=postgres").await {
-        Ok(_) => panic!("unexpected success"),
-        Err(ref e) if e.code() == Some(&SqlState::INVALID_PASSWORD) => {}
-        Err(e) => panic!("{}", e),
-    }
-}
-
-#[tokio::test]
-async fn plain_password_ok() {
-    connect("user=pass_user password=password dbname=postgres").await;
-}
-
-#[tokio::test]
-async fn md5_password_missing() {
-    connect_raw("user=md5_user dbname=postgres")
-        .await
-        .err()
-        .unwrap();
-}
-
-#[tokio::test]
-async fn md5_password_wrong() {
-    match connect_raw("user=md5_user password=foo dbname=postgres").await {
-        Ok(_) => panic!("unexpected success"),
-        Err(ref e) if e.code() == Some(&SqlState::INVALID_PASSWORD) => {}
-        Err(e) => panic!("{}", e),
-    }
-}
-
-#[tokio::test]
-async fn md5_password_ok() {
-    connect("user=md5_user password=password dbname=postgres").await;
-}
-
-#[tokio::test]
-async fn scram_password_missing() {
-    connect_raw("user=scram_user dbname=postgres")
-        .await
-        .err()
-        .unwrap();
-}
-
-#[tokio::test]
-async fn scram_password_wrong() {
-    match connect_raw("user=scram_user password=foo dbname=postgres").await {
-        Ok(_) => panic!("unexpected success"),
-        Err(ref e) if e.code() == Some(&SqlState::INVALID_PASSWORD) => {}
-        Err(e) => panic!("{}", e),
-    }
-}
-
-#[tokio::test]
-async fn scram_password_ok() {
-    connect("user=scram_user password=password dbname=postgres").await;
-}
-
-#[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn sync() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
     client.check_connection().await.unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn pipelined_prepare() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
-    let prepare1 = client.prepare("SELECT $1::HSTORE[]");
+    client
+        .batch_execute("CREATE DOMAIN pg_temp.rk_pipelined_domain AS INT")
+        .await
+        .unwrap();
+    let prepare1 = client.prepare("SELECT $1::pg_temp.rk_pipelined_domain[]");
     let prepare2 = client.prepare("SELECT $1::BIGINT");
 
     let (statement1, statement2) = try_join!(prepare1, prepare2).unwrap();
 
-    assert_eq!(statement1.params()[0].name(), "_hstore");
-    assert_eq!(statement1.columns()[0].type_().name(), "_hstore");
+    assert_eq!(statement1.params()[0].name(), "_rk_pipelined_domain");
+    assert_eq!(statement1.columns()[0].type_(), &statement1.params()[0]);
 
     assert_eq!(statement2.params()[0], Type::INT8);
     assert_eq!(statement2.columns()[0].type_(), &Type::INT8);
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn prepare_type_modifier() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     let statement = client
         .prepare("SELECT $1::BIGINT, $2::VARCHAR(7), $3::VARCHAR(101)")
@@ -194,8 +159,9 @@ async fn prepare_type_modifier() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn insert_select() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute("CREATE TEMPORARY TABLE foo (id SERIAL, name TEXT)")
@@ -218,8 +184,9 @@ async fn insert_select() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn custom_enum() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -247,8 +214,9 @@ async fn custom_enum() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn custom_domain() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute("CREATE DOMAIN pg_temp.session_id AS bytea CHECK(octet_length(VALUE) = 16)")
@@ -263,8 +231,9 @@ async fn custom_domain() {
 }
 
 #[tokio::test]
-async fn custom_array() {
-    let client = connect("user=postgres").await;
+#[ignore = "requires KINGBASE_TEST_URL and hstore"]
+async fn extension_hstore_array_catalog_type() {
+    let client = connect().await;
 
     let select = client.prepare("SELECT $1::HSTORE[]").await.unwrap();
 
@@ -280,8 +249,9 @@ async fn custom_array() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn custom_composite() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -312,8 +282,9 @@ async fn custom_composite() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn custom_range() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -333,9 +304,10 @@ async fn custom_range() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 #[allow(clippy::get_first)]
 async fn simple_query() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     let messages = client
         .simple_query(
@@ -390,10 +362,11 @@ async fn simple_query() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn cancel_query_raw() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
-    let socket = TcpStream::connect("127.0.0.1:5433").await.unwrap();
+    let socket = test_socket(&test_config()).await;
     let cancel_token = client.cancel_token();
     let cancel = cancel_token.cancel_query_raw(socket, NoTls);
     let cancel = time::sleep(Duration::from_millis(100)).then(|()| cancel);
@@ -407,8 +380,9 @@ async fn cancel_query_raw() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn transaction_commit() {
-    let mut client = connect("user=postgres").await;
+    let mut client = connect().await;
 
     client
         .batch_execute(
@@ -435,8 +409,9 @@ async fn transaction_commit() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn execute_typed() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -500,8 +475,9 @@ async fn execute_typed() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn transaction_rollback() {
-    let mut client = connect("user=postgres").await;
+    let mut client = connect().await;
 
     client
         .batch_execute(
@@ -527,8 +503,9 @@ async fn transaction_rollback() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn transaction_future_cancellation() {
-    let mut client = connect("user=postgres").await;
+    let mut client = connect().await;
 
     for i in 0.. {
         let done = {
@@ -551,8 +528,9 @@ async fn transaction_future_cancellation() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn transaction_commit_future_cancellation() {
-    let mut client = connect("user=postgres").await;
+    let mut client = connect().await;
 
     for i in 0.. {
         let done = {
@@ -576,8 +554,9 @@ async fn transaction_commit_future_cancellation() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn transaction_rollback_future_cancellation() {
-    let mut client = connect("user=postgres").await;
+    let mut client = connect().await;
 
     for i in 0.. {
         let done = {
@@ -601,8 +580,9 @@ async fn transaction_rollback_future_cancellation() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn transaction_rollback_drop() {
-    let mut client = connect("user=postgres").await;
+    let mut client = connect().await;
 
     client
         .batch_execute(
@@ -628,8 +608,9 @@ async fn transaction_rollback_drop() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn transaction_builder() {
-    let mut client = connect("user=postgres").await;
+    let mut client = connect().await;
 
     client
         .batch_execute(
@@ -663,8 +644,9 @@ async fn transaction_builder() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn copy_in() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -702,8 +684,9 @@ async fn copy_in() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn copy_in_large() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -737,8 +720,9 @@ async fn copy_in_large() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn copy_in_error() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -763,8 +747,9 @@ async fn copy_in_error() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn copy_out() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -793,12 +778,12 @@ async fn copy_out() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn notices() {
     let long_name = "x".repeat(65);
-    let (client, mut connection) =
-        connect_raw(&format!("user=postgres application_name={long_name}",))
-            .await
-            .unwrap();
+    let (client, mut connection) = connect_raw(test_config().application_name(long_name))
+        .await
+        .unwrap();
 
     let (tx, rx) = mpsc::unbounded();
     let stream =
@@ -807,7 +792,7 @@ async fn notices() {
     tokio::spawn(connection);
 
     client
-        .batch_execute("DROP DATABASE IF EXISTS noexistdb")
+        .batch_execute("DO $$ BEGIN RAISE NOTICE 'driver notice'; END $$")
         .await
         .unwrap();
 
@@ -826,15 +811,13 @@ async fn notices() {
         "identifier \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\" \
          will be truncated to \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\""
     );
-    assert_eq!(
-        notices[1].message(),
-        "database \"noexistdb\" does not exist, skipping"
-    );
+    assert_eq!(notices[1].message(), "driver notice");
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn notifications() {
-    let (client, mut connection) = connect_raw("user=postgres").await.unwrap();
+    let (client, mut connection) = connect_raw(&test_config()).await.unwrap();
 
     let (tx, rx) = mpsc::unbounded();
     let stream =
@@ -868,8 +851,9 @@ async fn notifications() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn query_portal() {
-    let mut client = connect("user=postgres").await;
+    let mut client = connect().await;
 
     client
         .batch_execute(
@@ -911,28 +895,32 @@ async fn query_portal() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn require_channel_binding() {
-    connect_raw("user=postgres channel_binding=require")
+    connect_raw(test_config().channel_binding(ChannelBinding::Require))
         .await
         .err()
         .unwrap();
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn prefer_channel_binding() {
-    connect("user=postgres channel_binding=prefer").await;
+    connect_config(test_config().channel_binding(ChannelBinding::Prefer)).await;
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn disable_channel_binding() {
-    connect("user=postgres channel_binding=disable").await;
+    connect_config(test_config().channel_binding(ChannelBinding::Disable)).await;
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn check_send() {
     fn is_send<T: Send>(_: &T) {}
 
-    let f = connect("user=postgres");
+    let f = connect();
     is_send(&f);
     let mut client = f.await;
 
@@ -962,8 +950,9 @@ async fn check_send() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn query_one() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -994,8 +983,9 @@ async fn query_one() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn query_typed_one() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -1051,8 +1041,9 @@ async fn query_typed_one() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn query_opt() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -1086,8 +1077,9 @@ async fn query_opt() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn query_typed_opt() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -1148,8 +1140,9 @@ async fn query_typed_opt() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn deferred_constraint() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -1174,8 +1167,9 @@ async fn deferred_constraint() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn query_typed_no_transaction() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
 
     client
         .batch_execute(
@@ -1220,8 +1214,9 @@ async fn query_typed_no_transaction() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn query_typed_with_transaction() {
-    let mut client = connect("user=postgres").await;
+    let mut client = connect().await;
 
     client
         .batch_execute(
@@ -1294,8 +1289,9 @@ async fn query_typed_with_transaction() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn query_scalar() {
-    let client = connect("user=postgres").await;
+    let client = connect().await;
     client
         .batch_execute(
             "

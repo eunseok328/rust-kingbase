@@ -1,6 +1,33 @@
-use crate::{FromSql, Type};
+use crate::{Field, FromSql, Type};
 pub use bytes::BytesMut;
 use std::error::Error;
+
+/// Maps each catalog field, in catalog order, to a distinct Rust field.
+pub fn composite_field_indices<const N: usize>(
+    fields: &[Field],
+    names: [&str; N],
+) -> Option<[usize; N]> {
+    if fields.len() != N {
+        return None;
+    }
+
+    let mut indices = [0; N];
+    let mut used = [false; N];
+    for (field, index) in fields.iter().zip(&mut indices) {
+        let mut candidates = names
+            .iter()
+            .enumerate()
+            .filter(|&(_, name)| field.matches_name(name));
+        let (position, _) = candidates.next()?;
+        if candidates.next().is_some() || used[position] {
+            return None;
+        }
+        used[position] = true;
+        *index = position;
+    }
+
+    Some(indices)
+}
 
 pub fn read_be_i32(buf: &mut &[u8]) -> Result<i32, Box<dyn Error + Sync + Send>> {
     let val = buf

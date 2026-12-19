@@ -11,7 +11,7 @@
 //! async fn main() -> Result<(), Error> {
 //!     // Connect to the database.
 //!     let (client, connection) =
-//!         tokio_kingbase::connect("host=localhost user=postgres", NoTls).await?;
+//!         tokio_kingbase::connect("host=localhost user=system", NoTls).await?;
 //!
 //!     // The connection object performs the actual communication with the database,
 //!     // so spawn it off to run on its own.
@@ -39,6 +39,8 @@
 //! Calling a method like `Client::query` on its own does nothing. The associated request is not sent to the database
 //! until the future returned by the method is first polled. Requests are executed in the order that they are first
 //! polled, not in the order that their futures are created.
+//! When a typed CALL needs a catalog lookup for parameter directions, it keeps its place in the request order until
+//! the CALL is sent. Its result can still be consumed concurrently with later requests.
 //!
 //! # Pipelining
 //!
@@ -125,8 +127,9 @@
 //! | `with-time-0_3` | Enable support for the 0.3 version of the `time` crate. | [time](https://crates.io/crates/time/0.3.0) 0.3 | no |
 #![warn(rust_2018_idioms, clippy::all, missing_docs)]
 
+pub use crate::call::CallParameterDirection;
 pub use crate::cancel_token::CancelToken;
-pub use crate::client::{Client, CompatibleMode};
+pub use crate::client::{Client, CompatibleMode, CompatibleModeProbe};
 pub use crate::config::Config;
 pub use crate::connection::Connection;
 pub use crate::copy_in::CopyInSink;

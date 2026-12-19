@@ -1,18 +1,14 @@
 [package]
 name = "tokio-kingbase"
-version = "0.7.18"
-authors = ["Steven Fackler <sfackler@gmail.com>"]
+version.workspace = true
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "A native, asynchronous Kingbase client"
-repository = "https://github.com/eunseok328/rust-kingbase"
+repository.workspace = true
 readme = "../README.md"
 keywords = ["database", "kingbase", "sql", "async"]
 categories = ["database"]
 rust-version = "1.85"
-
-[lib]
-test = false
 
 [[bench]]
 name = "bench"
@@ -24,7 +20,7 @@ all-features = true
 [features]
 default = ["runtime"]
 runtime = ["tokio/net", "tokio/time"]
-with-kingbase-cert = ["dep:openssl"]
+with-kingbase-cert = ["dep:openssl", "tokio/rt"]
 
 array-impls = ["kingbase-types/array-impls"]
 with-bit-vec-0_6 = ["kingbase-types/with-bit-vec-0_6"]
@@ -64,9 +60,9 @@ parking_lot = "0.12"
 percent-encoding = "2.0"
 pin-project-lite = "0.2.11"
 phf = "0.13"
-kingbase-protocol = { version = "0.6.12", path = "../kingbase-protocol" }
-kingbase-types = { version = "0.2.14", path = "../kingbase-types" }
-tokio = { version = "1.27", features = ["io-util", "rt"] }
+kingbase-protocol = { workspace = true }
+kingbase-types = { workspace = true }
+tokio = { version = "1.27", features = ["io-util", "rt", "sync"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 rand = "0.10.0"
 whoami = "2.0.1"
@@ -80,6 +76,9 @@ network-interface = "2.0.5"
 [dependencies.openssl]
 version = "0.10"
 optional = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = [
@@ -96,6 +95,7 @@ tokio = { version = "1.0", features = [
   "time",
 ] }
 
+bigdecimal-04 = { version = "0.4", package = "bigdecimal" }
 bit-vec-06 = { version = "0.6", package = "bit-vec" }
 bit-vec-07 = { version = "0.7", package = "bit-vec" }
 bit-vec-08 = { version = "0.8", package = "bit-vec" }
@@ -106,6 +106,7 @@ geo-types-06 = { version = "0.6", package = "geo-types" }
 geo-types-07 = { version = "0.7", package = "geo-types" }
 jiff-01 = { version = "0.1", package = "jiff" }
 jiff-02 = { version = "0.2", package = "jiff" }
+rust-decimal-1 = { version = "1.0", package = "rust_decimal" }
 serde_json-1 = { version = "1.0", package = "serde_json" }
 smol_str-01 = { version = "0.1", package = "smol_str" }
 uuid-08 = { version = "0.8", package = "uuid" }

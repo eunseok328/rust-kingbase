@@ -18,7 +18,7 @@ pub fn domain_body(name: &str, field: &syn::Field) -> TokenStream {
     let ty = &field.ty;
 
     quote! {
-        if type_.name() != #name {
+        if !type_.matches_name(#name) {
             return false;
         }
 
@@ -37,11 +37,11 @@ pub fn enum_body(name: &str, variants: &[Variant], allow_mismatch: bool) -> Toke
 
     if allow_mismatch {
         quote! {
-            type_.name() == #name
+            type_.matches_name(#name)
         }
     } else {
         quote! {
-            if type_.name() != #name {
+            if !type_.matches_name(#name) {
                 return false;
             }
 
@@ -67,30 +67,28 @@ pub fn enum_body(name: &str, variants: &[Variant], allow_mismatch: bool) -> Toke
 }
 
 pub fn composite_body(name: &str, trait_: &str, fields: &[Field]) -> TokenStream {
-    let num_fields = fields.len();
     let trait_ = Ident::new(trait_, Span::call_site());
     let traits = iter::repeat(&trait_);
+    let indices = 0..fields.len();
     let field_names = fields.iter().map(|f| &f.name);
     let field_types = fields.iter().map(|f| &f.type_);
 
     quote! {
-        if type_.name() != #name {
+        if !type_.matches_name(#name) {
             return false;
         }
 
         match *type_.kind() {
             ::kingbase_types::Kind::Composite(ref fields) => {
-                if fields.len() != #num_fields {
+                let Some(indices) = ::kingbase_types::private::composite_field_indices(
+                    fields, [#(#field_names),*],
+                ) else {
                     return false;
-                }
+                };
 
-                fields.iter().all(|f| {
-                    #(
-                        if f.matches_name(#field_names) {
-                            return <#field_types as ::kingbase_types::#traits>::accepts(f.type_());
-                        }
-                    )*
-                    false
+                fields.iter().zip(indices).all(|(field, index)| match index {
+                    #(#indices => <#field_types as ::kingbase_types::#traits>::accepts(field.type_()),)*
+                    _ => false,
                 })
             }
             _ => false,

@@ -5,20 +5,21 @@ use std::time::Instant;
 use tokio::runtime::Runtime;
 use tokio_kingbase::{Client, NoTls};
 
-fn setup() -> (Client, Runtime) {
+fn setup(url: &str) -> (Client, Runtime) {
     let runtime = Runtime::new().unwrap();
     let (client, conn) = runtime
-        .block_on(tokio_kingbase::connect(
-            "host=localhost port=5433 user=postgres",
-            NoTls,
-        ))
+        .block_on(tokio_kingbase::connect(url, NoTls))
         .unwrap();
     runtime.spawn(async { conn.await.unwrap() });
     (client, runtime)
 }
 
 fn query_prepared(c: &mut Criterion) {
-    let (client, runtime) = setup();
+    let Ok(url) = std::env::var("KINGBASE_TEST_URL") else {
+        eprintln!("Skipping database benchmark. Set KINGBASE_TEST_URL to run it.");
+        return;
+    };
+    let (client, runtime) = setup(&url);
     let statement = runtime.block_on(client.prepare("SELECT $1::INT8")).unwrap();
     c.bench_function("runtime_block_on", move |b| {
         b.iter(|| {
@@ -28,13 +29,13 @@ fn query_prepared(c: &mut Criterion) {
         })
     });
 
-    let (client, runtime) = setup();
+    let (client, runtime) = setup(&url);
     let statement = runtime.block_on(client.prepare("SELECT $1::INT8")).unwrap();
     c.bench_function("executor_block_on", move |b| {
         b.iter(|| futures_executor::block_on(client.query(&statement, &[&1i64])).unwrap())
     });
 
-    let (client, runtime) = setup();
+    let (client, runtime) = setup(&url);
     let client = Arc::new(client);
     let statement = runtime.block_on(client.prepare("SELECT $1::INT8")).unwrap();
     c.bench_function("spawned", move |b| {

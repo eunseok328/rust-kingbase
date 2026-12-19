@@ -1,12 +1,13 @@
 #![cfg(test)]
 
-use kingbase::Client;
+use kingbase::{Client, NoTls};
 use kingbase_types::{FromSqlOwned, ToSql};
 use std::fmt;
 
 mod composites;
 mod domains;
 mod enums;
+mod oracle_names;
 mod transparent;
 
 pub fn test_type<T, S>(conn: &mut Client, sql_type: &str, checks: &[(T, S)])
@@ -54,4 +55,10 @@ pub fn test_type_asymmetric<T, F, S, C>(
 #[test]
 fn compile_fail() {
     trybuild::TestCases::new().compile_fail("src/compile-fail/*.rs");
+}
+
+fn connect() -> Client {
+    let url = std::env::var("KINGBASE_TEST_URL")
+        .expect("set KINGBASE_TEST_URL to a KingbaseES test database");
+    Client::connect(&url, NoTls).unwrap()
 }

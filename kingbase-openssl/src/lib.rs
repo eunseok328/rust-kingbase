@@ -14,7 +14,7 @@
 //! let connector = MakeTlsConnector::new(builder.build());
 //!
 //! let connect_future = tokio_kingbase::connect(
-//!     "host=localhost user=postgres sslmode=require",
+//!     "host=localhost user=system sslmode=require",
 //!     connector,
 //! );
 //! # }
@@ -36,7 +36,7 @@
 //! let connector = MakeTlsConnector::new(builder.build());
 //!
 //! let client = kingbase::Client::connect(
-//!     "host=localhost user=postgres sslmode=require",
+//!     "host=localhost user=system sslmode=require",
 //!     connector,
 //! )?;
 //! # }
@@ -47,7 +47,6 @@
 //! ```
 #![warn(rust_2018_idioms, clippy::all, missing_docs)]
 
-#[cfg(feature = "runtime")]
 use openssl::error::ErrorStack;
 use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
@@ -73,6 +72,7 @@ use tokio_openssl::SslStream;
 #[cfg(test)]
 mod test;
 
+#[cfg(feature = "runtime")]
 type ConfigCallback =
     dyn Fn(&mut ConnectConfiguration, &str) -> Result<(), ErrorStack> + Sync + Send;
 

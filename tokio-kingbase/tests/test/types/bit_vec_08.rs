@@ -3,6 +3,7 @@ use bit_vec_08::BitVec;
 use crate::types::test_type;
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_bit_params() {
     let mut bv = BitVec::from_bytes(&[0b0110_1001, 0b0000_0111]);
     bv.pop();
@@ -15,6 +16,7 @@ async fn test_bit_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_varbit_params() {
     let mut bv = BitVec::from_bytes(&[0b0110_1001, 0b0000_0111]);
     bv.pop();

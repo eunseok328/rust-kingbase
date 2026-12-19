@@ -25,8 +25,14 @@ impl Drop for StatementInner {
                 frontend::sync(buf);
                 buf.split().freeze()
             });
-            let response = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)));
-            tokio::spawn(async move {
+            let response =
+                client.send_unordered(RequestMessages::Single(FrontendMessage::Raw(buf)));
+            // Closing is already queued. A statement may outlive the runtime
+            // that created it, so only spawn the response logger when possible.
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            runtime.spawn(async move {
                 let result = async move {
                     match response?.next().await? {
                         Message::CloseComplete => Ok(()),
@@ -41,6 +47,27 @@ impl Drop for StatementInner {
     }
 }
 
+// Once Parse has been queued, dropping this value must close the name even if
+// preparation fails or is cancelled before the type metadata arrives.
+pub(crate) struct PendingStatement(StatementInner);
+
+impl PendingStatement {
+    pub(crate) fn new(client: &Arc<InnerClient>, name: String) -> Self {
+        Self(StatementInner {
+            client: Arc::downgrade(client),
+            name,
+            params: Vec::new(),
+            columns: Vec::new(),
+        })
+    }
+
+    pub(crate) fn finish(mut self, params: Vec<Type>, columns: Vec<Column>) -> Statement {
+        self.0.params = params;
+        self.0.columns = columns;
+        Statement(Arc::new(self.0))
+    }
+}
+
 /// A prepared statement.
 ///
 /// Prepared statements can only be used with the connection that created them.
@@ -48,20 +75,6 @@ impl Drop for StatementInner {
 pub struct Statement(Arc<StatementInner>);
 
 impl Statement {
-    pub(crate) fn new(
-        inner: &Arc<InnerClient>,
-        name: String,
-        params: Vec<Type>,
-        columns: Vec<Column>,
-    ) -> Statement {
-        Statement(Arc::new(StatementInner {
-            client: Arc::downgrade(inner),
-            name,
-            params,
-            columns,
-        }))
-    }
-
     pub(crate) fn unnamed(params: Vec<Type>, columns: Vec<Column>) -> Statement {
         Statement(Arc::new(StatementInner {
             client: Weak::new(),

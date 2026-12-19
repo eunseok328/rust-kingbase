@@ -3,6 +3,7 @@ use kingbase_protocol::types;
 use std::error::Error;
 use time_02::{Date, Duration, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset, date, time};
 
+use crate::kingbase::{SqlServerDateTime2, SqlServerTime};
 use crate::{FromSql, IsNull, ToSql, Type};
 
 #[rustfmt::skip]
@@ -26,7 +27,12 @@ fn date_in_range(julian_day: i64) -> bool {
 }
 
 impl<'a> FromSql<'a> for PrimitiveDateTime {
-    fn from_sql(_: &Type, raw: &[u8]) -> Result<PrimitiveDateTime, Box<dyn Error + Sync + Send>> {
+    fn from_sql(ty: &Type, raw: &[u8]) -> Result<PrimitiveDateTime, Box<dyn Error + Sync + Send>> {
+        if *ty == Type::SQLSERVER_DATETIME2 {
+            let (days, time) = SqlServerDateTime2::from_sql(ty, raw)?.day_and_time()?;
+            let date = base().date() + Duration::days(days);
+            return Ok(PrimitiveDateTime::new(date, sqlserver_time(time)?));
+        }
         let t = types::timestamp_from_sql(raw)?;
         // adding the sub-day remainder can shift the date by at most one day, so
         // a one-day margin guarantees the add below cannot overflow the range.
@@ -43,12 +49,18 @@ impl<'a> FromSql<'a> for PrimitiveDateTime {
         MYSQL_SYS_TIMESTAMP,
         ORACLE_SYS_DATE,
         SQLSERVER_DATETIME,
+        SQLSERVER_DATETIME2,
         SQLSERVER_SMALLDATETIME
     );
 }
 
 impl ToSql for PrimitiveDateTime {
-    fn to_sql(&self, _: &Type, w: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+    fn to_sql(&self, ty: &Type, w: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        if *ty == Type::SQLSERVER_DATETIME2 {
+            let days = (self.date() - base().date()).whole_days();
+            let time = sqlserver_clock(self.time())?;
+            return SqlServerDateTime2::from_day_and_time(days, time)?.to_sql(ty, w);
+        }
         let time = match i64::try_from((*self - base()).whole_microseconds()) {
             Ok(time) => time,
             Err(_) => return Err("value too large to transmit".into()),
@@ -63,6 +75,7 @@ impl ToSql for PrimitiveDateTime {
         MYSQL_SYS_TIMESTAMP,
         ORACLE_SYS_DATE,
         SQLSERVER_DATETIME,
+        SQLSERVER_DATETIME2,
         SQLSERVER_SMALLDATETIME
     );
     to_sql_checked!();
@@ -74,7 +87,7 @@ impl<'a> FromSql<'a> for OffsetDateTime {
         Ok(primitive.assume_utc())
     }
 
-    accepts!(TIMESTAMPTZ);
+    accepts!(TIMESTAMPTZ, MYSQL_SYS_TIMESTAMP);
 }
 
 impl ToSql for OffsetDateTime {
@@ -90,7 +103,7 @@ impl ToSql for OffsetDateTime {
         primitive.to_sql(type_, w)
     }
 
-    accepts!(TIMESTAMPTZ);
+    accepts!(TIMESTAMPTZ, MYSQL_SYS_TIMESTAMP);
     to_sql_checked!();
 }
 
@@ -104,7 +117,7 @@ impl<'a> FromSql<'a> for Date {
         Ok(base().date() + Duration::days(i64::from(jd)))
     }
 
-    accepts!(DATE, SQLSERVER_SYS_DATE);
+    accepts!(DATE, MYSQL_SYS_DATE, SQLSERVER_SYS_DATE);
 }
 
 impl ToSql for Date {
@@ -116,30 +129,45 @@ impl ToSql for Date {
         Ok(IsNull::No)
     }
 
-    accepts!(DATE, SQLSERVER_SYS_DATE);
+    accepts!(DATE, MYSQL_SYS_DATE, SQLSERVER_SYS_DATE);
     to_sql_checked!();
 }
 
 impl<'a> FromSql<'a> for Time {
-    fn from_sql(_: &Type, raw: &[u8]) -> Result<Time, Box<dyn Error + Sync + Send>> {
-        let usec = types::time_from_sql(raw)?;
+    fn from_sql(ty: &Type, raw: &[u8]) -> Result<Time, Box<dyn Error + Sync + Send>> {
+        if *ty == Type::SQLSERVER_SYS_TIME {
+            return sqlserver_time(SqlServerTime::from_sql(ty, raw)?);
+        }
+        let usec = crate::kingbase::validate_time_of_day(ty, types::time_from_sql(raw)?)?;
         Ok(time!(00:00:00) + Duration::microseconds(usec))
     }
 
-    accepts!(TIME);
+    accepts!(TIME, MYSQL_SYS_TIME, SQLSERVER_SYS_TIME);
 }
 
 impl ToSql for Time {
-    fn to_sql(&self, _: &Type, w: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+    fn to_sql(&self, ty: &Type, w: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        if *ty == Type::SQLSERVER_SYS_TIME {
+            return sqlserver_clock(*self)?.to_sql(ty, w);
+        }
         let delta = *self - time!(00:00:00);
         let time = match i64::try_from(delta.whole_microseconds()) {
             Ok(time) => time,
             Err(_) => return Err("value too large to transmit".into()),
         };
-        types::time_to_sql(time, w);
+        types::time_to_sql(crate::kingbase::validate_time_of_day(ty, time)?, w);
         Ok(IsNull::No)
     }
 
-    accepts!(TIME);
+    accepts!(TIME, MYSQL_SYS_TIME, SQLSERVER_SYS_TIME);
     to_sql_checked!();
+}
+
+fn sqlserver_time(time: SqlServerTime) -> Result<Time, Box<dyn Error + Sync + Send>> {
+    let (hour, minute, second, nanos) = time.clock();
+    Ok(Time::try_from_hms_nano(hour, minute, second, nanos)?)
+}
+
+fn sqlserver_clock(time: Time) -> Result<SqlServerTime, &'static str> {
+    SqlServerTime::from_clock(time.hour(), time.minute(), time.second(), time.nanosecond())
 }

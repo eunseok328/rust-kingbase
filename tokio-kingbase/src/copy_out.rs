@@ -19,7 +19,9 @@ pub async fn copy_out(client: &InnerClient, statement: Statement) -> Result<Copy
 }
 
 async fn start(client: &InnerClient, buf: Bytes) -> Result<Responses, Error> {
-    let mut responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+    let mut responses = client
+        .send(RequestMessages::Single(FrontendMessage::Raw(buf)))
+        .await?;
 
     match responses.next().await? {
         Message::BindComplete => {}

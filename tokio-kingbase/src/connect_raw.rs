@@ -5,7 +5,7 @@ use crate::error::SqlState;
 use crate::maybe_tls_stream::MaybeTlsStream;
 use crate::sql_compat::SqlParseSettings;
 use crate::tls::{TlsConnect, TlsStream};
-use crate::{Client, Connection, Error, SimpleQueryMessage};
+use crate::{Client, CompatibleMode, CompatibleModeProbe, Connection, Error, SimpleQueryMessage};
 use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
 use futures_channel::mpsc;
@@ -136,20 +136,53 @@ where
         receiver,
         sql_parse_settings,
     );
-    probe_kingbase_compatibility(&client, &mut connection).await?;
+    if let Err(error) = probe_kingbase_compatibility(&client, &mut connection).await {
+        let Some(code) = error
+            .code()
+            .filter(|code| is_compatibility_probe_rejection(code))
+        else {
+            return Err(error);
+        };
+        client
+            .inner()
+            .set_compatible_mode_probe_failure(code.clone());
+    }
+    if let Some(expected) = config.expected_compatible_mode {
+        check_expected_compatible_mode(expected, client.compatible_mode_probe())?;
+    }
 
     Ok((client, connection))
 }
 
-fn should_ignore_kingbase_probe_error(error: &Error) -> bool {
-    matches!(
-        error.code(),
-        Some(code)
-            if code == &SqlState::UNDEFINED_TABLE
-                || code == &SqlState::UNDEFINED_COLUMN
-                || code == &SqlState::INSUFFICIENT_PRIVILEGE
-                || code == &SqlState::FEATURE_NOT_SUPPORTED
-    )
+fn is_compatibility_probe_rejection(code: &SqlState) -> bool {
+    [
+        SqlState::UNDEFINED_TABLE,
+        SqlState::UNDEFINED_COLUMN,
+        SqlState::INSUFFICIENT_PRIVILEGE,
+        SqlState::FEATURE_NOT_SUPPORTED,
+    ]
+    .contains(code)
+}
+
+fn check_expected_compatible_mode(
+    expected: CompatibleMode,
+    probe: CompatibleModeProbe,
+) -> Result<(), Error> {
+    let detail = match probe {
+        CompatibleModeProbe::Detected(mode) if mode == expected => return Ok(()),
+        CompatibleModeProbe::Missing if expected == CompatibleMode::Pg => return Ok(()),
+        CompatibleModeProbe::Detected(mode) => format!("server reported {mode:?}"),
+        CompatibleModeProbe::Missing => "server reported no database_mode".into(),
+        CompatibleModeProbe::Unknown(mode) => {
+            format!("server reported an unknown database_mode {mode:?}")
+        }
+        CompatibleModeProbe::Failed(code) => {
+            format!("compatibility probe failed with SQLSTATE {}", code.code())
+        }
+    };
+    Err(Error::config(
+        format!("expected compatibility mode {expected:?}, but {detail}").into(),
+    ))
 }
 
 async fn probe_kingbase_compatibility<S, T>(
@@ -165,6 +198,7 @@ SELECT name, setting
 FROM pg_settings
 WHERE name = 'database_mode'
    OR name = 'ora_input_emptystr_isnull'
+   OR name = 'enable_backquote'
    OR name = 'enable_unpaired_comment'
    OR name = 'sql_mode'
    OR name = 'standard_conforming_strings'
@@ -173,19 +207,14 @@ WHERE name = 'database_mode'
     let mut settings = HashMap::new();
     let mut rows = pin!(client.simple_query_raw(KINGBASE_COMPATIBILITY_QUERY));
 
-    let rows = match future::poll_fn(|cx| {
+    let rows = future::poll_fn(|cx| {
         if connection.poll_for_startup(cx)?.is_ready() {
             return Poll::Ready(Err(Error::closed()));
         }
 
         rows.as_mut().poll(cx)
     })
-    .await
-    {
-        Ok(rows) => rows,
-        Err(e) if should_ignore_kingbase_probe_error(&e) => return Ok(()),
-        Err(e) => return Err(e),
-    };
+    .await?;
     let mut rows = pin!(rows);
 
     loop {
@@ -197,21 +226,19 @@ WHERE name = 'database_mode'
             rows.as_mut().poll_next(cx)
         });
 
-        match next.await.transpose() {
-            Ok(Some(SimpleQueryMessage::Row(row))) => {
+        match next.await.transpose()? {
+            Some(SimpleQueryMessage::Row(row)) => {
                 let name = row.try_get(0)?;
                 let setting = row.try_get(1)?;
                 if let (Some(name), Some(setting)) = (name, setting) {
                     settings.insert(name.to_string(), setting.to_string());
                 }
             }
-            Ok(Some(_)) => {}
-            Ok(None) => {
+            Some(_) => {}
+            None => {
                 client.inner().set_kingbase_server_settings(settings);
                 return Ok(());
             }
-            Err(e) if should_ignore_kingbase_probe_error(&e) => return Ok(()),
-            Err(e) => return Err(e),
         }
     }
 }
@@ -258,11 +285,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     T: TlsStream + Unpin,
 {
-    let mut mac_addresses = None;
-    let mut certificate_sent = false;
-    match read_authentication_message(stream, &mut mac_addresses, config, &mut certificate_sent)
-        .await?
-    {
+    let mut state = AuthenticationState::default();
+    match read_authentication_message(stream, config, &mut state).await? {
         Some(Message::AuthenticationOk) => {
             can_skip_channel_binding(config)?;
             return Ok(());
@@ -315,9 +339,8 @@ where
         None => return Err(Error::closed()),
     }
 
-    match read_authentication_message(stream, &mut mac_addresses, config, &mut certificate_sent)
-        .await?
-    {
+    state.awaiting_authentication_ok();
+    match read_authentication_message(stream, config, &mut state).await? {
         Some(Message::AuthenticationOk) => Ok(()),
         Some(Message::ErrorResponse(body)) => Err(Error::db(body)),
         Some(_) => Err(Error::unexpected_message()),
@@ -325,11 +348,52 @@ where
     }
 }
 
+#[derive(Default)]
+struct AuthenticationState {
+    mac_addresses: Option<String>,
+    mac_sent: bool,
+    certificate_sent: bool,
+    waiting_for_ok: bool,
+}
+
+impl AuthenticationState {
+    fn accept_mac(&mut self) -> Result<(), Error> {
+        if self.mac_sent {
+            return Err(Error::authentication(
+                "repeated Kingbase MAC authentication request in the same login phase".into(),
+            ));
+        }
+        self.mac_sent = true;
+        Ok(())
+    }
+
+    fn accept_certificate(&mut self) -> Result<(), Error> {
+        if self.waiting_for_ok {
+            return Err(Error::authentication(
+                "unexpected Kingbase certificate request while awaiting authentication completion"
+                    .into(),
+            ));
+        }
+        if self.certificate_sent {
+            return Err(Error::authentication(
+                "repeated Kingbase certificate authentication request".into(),
+            ));
+        }
+        self.certificate_sent = true;
+        self.mac_sent = false;
+        Ok(())
+    }
+
+    fn awaiting_authentication_ok(&mut self) {
+        self.waiting_for_ok = true;
+        self.mac_sent = false;
+    }
+}
+
 async fn read_authentication_message<S, T>(
     stream: &mut StartupStream<S, T>,
-    mac_addresses: &mut Option<String>,
     config: &Config,
-    certificate_sent: &mut bool,
+    state: &mut AuthenticationState,
 ) -> Result<Option<Message>, Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -338,9 +402,10 @@ where
     loop {
         match stream.try_next().await.map_err(Error::io)? {
             Some(Message::AuthenticationMac) => {
-                let addresses = match mac_addresses {
+                state.accept_mac()?;
+                let addresses = match &mut state.mac_addresses {
                     Some(addresses) => addresses,
-                    None => mac_addresses.insert(
+                    None => state.mac_addresses.insert(
                         crate::mac_address::mac_addresses()
                             .map_err(|error| Error::authentication(error.into()))?,
                     ),
@@ -351,15 +416,11 @@ where
                 authenticate_password(stream, addresses.as_bytes()).await?;
             }
             Some(Message::AuthenticationKingbaseCertificate(challenge)) => {
-                if *certificate_sent {
-                    return Err(Error::authentication(
-                        "repeated Kingbase certificate authentication request".into(),
-                    ));
-                }
-                *certificate_sent = true;
+                state.accept_certificate()?;
                 #[cfg(feature = "with-kingbase-cert")]
                 {
-                    let response = crate::kingbase_cert::response(config, &challenge)
+                    let response = crate::kingbase_cert::response(config, challenge)
+                        .await
                         .map_err(Error::authentication)?;
                     stream
                         .send(FrontendMessage::Raw(response))
@@ -530,5 +591,32 @@ where
             Some(_) => return Err(Error::unexpected_message()),
             None => return Err(Error::closed()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AuthenticationState;
+
+    #[test]
+    fn mac_check_is_allowed_once_per_authentication_phase() {
+        let mut state = AuthenticationState::default();
+        assert!(state.accept_mac().is_ok());
+        assert!(state.accept_mac().is_err());
+        assert!(state.accept_certificate().is_ok());
+        assert!(state.accept_certificate().is_err());
+        assert!(state.accept_mac().is_ok());
+        assert!(state.accept_mac().is_err());
+        state.awaiting_authentication_ok();
+        assert!(state.accept_mac().is_ok());
+        assert!(state.accept_mac().is_err());
+    }
+
+    #[test]
+    fn certificate_check_requires_the_initial_authentication_phase() {
+        let mut state = AuthenticationState::default();
+        state.awaiting_authentication_ok();
+        assert!(state.accept_certificate().is_err());
+        assert!(!state.certificate_sent);
     }
 }

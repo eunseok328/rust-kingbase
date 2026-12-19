@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: clippy
       - run: echo "version=$(rustc --version)" >> $GITHUB_OUTPUT
@@ -79,6 +79,18 @@ jobs:
         env:
           RUSTFLAGS: --cfg getrandom_backend="wasm_js"
 
+  windows-system-time:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        toolchain: ['1.85.0', stable]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - run: cargo test --locked -p kingbase-types --test type_boundaries system_time
+
   test:
     name: tests without a database
     runs-on: ubuntu-latest
@@ -102,17 +114,31 @@ jobs:
         with:
           path: target
           key: test-target-${{ runner.os }}-${{ steps.rust-version.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-      - name: Protocol and authentication tests
-        run: cargo test --locked -p kingbase-protocol --lib --test md5_sharding_auth
-      - name: Type conversion tests
-        run: cargo test --locked -p kingbase-types --features with-chrono-0_4,with-uuid-1,with-bigdecimal-0_4,with-bit-vec-0_6,with-serde_json-1 --lib
-      - name: Synchronous authentication tests
-        run: cargo test --locked -p kingbase --test md5_sharding_auth
-      - name: Asynchronous compatibility and authentication tests
-        run: cargo test --locked -p tokio-kingbase --features with-chrono-0_4,with-uuid-1,with-bigdecimal-0_4,with-bit-vec-0_6,with-serde_json-1,with-kingbase-cert --test prisma-compat --test placeholder_compat --test md5_sharding_auth --test mac_auth --test kcert_auth
-      - name: Documentation tests
-        run: cargo test --locked --workspace --doc
-      - name: Check without default features
-        run: cargo check --locked --manifest-path tokio-kingbase/Cargo.toml --lib --no-default-features
-      - name: Check all features
-        run: cargo check --locked --manifest-path tokio-kingbase/Cargo.toml --all-targets --all-features
+      - run: cargo test --locked --workspace
+      - run: cargo test --locked -p tokio-kingbase --no-default-features
+      - run: cargo test --locked -p tokio-kingbase --all-features
+      - run: cargo test --locked --manifest-path test/Cargo.toml --test kingbase_codec_probe
+      - name: Report database compatibility tests by mode
+        if: ${{ !cancelled() }}
+        env:
+          KINGBASE_PG_URL: ${{ github.event_name == 'push' && secrets.KINGBASE_PG_URL || '' }}
+          KINGBASE_MYSQL_URL: ${{ github.event_name == 'push' && secrets.KINGBASE_MYSQL_URL || '' }}
+          KINGBASE_ORACLE_URL: ${{ github.event_name == 'push' && secrets.KINGBASE_ORACLE_URL || '' }}
+          KINGBASE_SQLSERVER_URL: ${{ github.event_name == 'push' && secrets.KINGBASE_SQLSERVER_URL || '' }}
+        run: |
+          result=0
+          {
+            printf '| Mode | Result |\n| --- | --- |\n'
+            for mode in pg mysql oracle sqlserver; do
+              url_var="KINGBASE_${mode^^}_URL"
+              if [[ -z "${!url_var}" ]]; then
+                printf '| %s | Skipped (%s unavailable for this run) |\n' "$mode" "$url_var"
+              elif cargo test --locked -p tokio-kingbase --features with-chrono-0_4,with-serde_json-1,with-rust_decimal-1,with-bigdecimal-0_4 --test placeholder_compat "${mode}_live_" -- --ignored >&2; then
+                printf '| %s | Passed |\n' "$mode"
+              else
+                printf '| %s | Failed (see test output) |\n' "$mode"
+                result=1
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$result"

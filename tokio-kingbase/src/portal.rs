@@ -19,7 +19,7 @@ impl Drop for Inner {
                 frontend::sync(buf);
                 buf.split().freeze()
             });
-            let _ = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)));
+            let _ = client.send_unordered(RequestMessages::Single(FrontendMessage::Raw(buf)));
         }
     }
 }

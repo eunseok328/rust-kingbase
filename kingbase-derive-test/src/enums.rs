@@ -1,9 +1,10 @@
 use crate::test_type;
-use kingbase::{Client, NoTls, error::DbError};
+use kingbase::error::DbError;
 use kingbase_types::{FromSql, ToSql, WrongType};
 use std::error::Error;
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn defaults() {
     #[derive(Debug, ToSql, FromSql, PartialEq)]
     enum Foo {
@@ -11,7 +12,7 @@ fn defaults() {
         Baz,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.execute("CREATE TYPE pg_temp.\"Foo\" AS ENUM ('Bar', 'Baz')", &[])
         .unwrap();
 
@@ -23,6 +24,7 @@ fn defaults() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn name_overrides() {
     #[derive(Debug, ToSql, FromSql, PartialEq)]
     #[kingbase(name = "mood")]
@@ -35,7 +37,7 @@ fn name_overrides() {
         Happy,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.execute(
         "CREATE TYPE pg_temp.mood AS ENUM ('sad', 'ok', 'happy')",
         &[],
@@ -54,6 +56,7 @@ fn name_overrides() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn rename_all_overrides() {
     #[derive(Debug, ToSql, FromSql, PartialEq)]
     #[kingbase(name = "mood", rename_all = "snake_case")]
@@ -64,7 +67,7 @@ fn rename_all_overrides() {
         VeryHappy,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.execute(
         "CREATE TYPE pg_temp.mood AS ENUM ('very_sad', 'okay', 'very_happy')",
         &[],
@@ -83,6 +86,7 @@ fn rename_all_overrides() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn wrong_name() {
     #[derive(Debug, ToSql, FromSql, PartialEq)]
     enum Foo {
@@ -90,7 +94,7 @@ fn wrong_name() {
         Baz,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.execute("CREATE TYPE pg_temp.foo AS ENUM ('Bar', 'Baz')", &[])
         .unwrap();
 
@@ -99,6 +103,7 @@ fn wrong_name() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn extra_variant() {
     #[derive(Debug, ToSql, FromSql, PartialEq)]
     #[kingbase(name = "foo")]
@@ -108,7 +113,7 @@ fn extra_variant() {
         Buz,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.execute("CREATE TYPE pg_temp.foo AS ENUM ('Bar', 'Baz')", &[])
         .unwrap();
 
@@ -117,6 +122,7 @@ fn extra_variant() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn missing_variant() {
     #[derive(Debug, ToSql, FromSql, PartialEq)]
     #[kingbase(name = "foo")]
@@ -124,7 +130,7 @@ fn missing_variant() {
         Bar,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.execute("CREATE TYPE pg_temp.foo AS ENUM ('Bar', 'Baz')", &[])
         .unwrap();
 
@@ -133,6 +139,7 @@ fn missing_variant() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn allow_mismatch_enums() {
     #[derive(Debug, ToSql, FromSql, PartialEq)]
     #[kingbase(allow_mismatch)]
@@ -140,7 +147,7 @@ fn allow_mismatch_enums() {
         Bar,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.execute("CREATE TYPE pg_temp.\"Foo\" AS ENUM ('Bar', 'Baz')", &[])
         .unwrap();
 
@@ -149,6 +156,7 @@ fn allow_mismatch_enums() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn missing_enum_variant() {
     #[derive(Debug, ToSql, FromSql, PartialEq)]
     #[kingbase(allow_mismatch)]
@@ -157,7 +165,7 @@ fn missing_enum_variant() {
         Buz,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.execute("CREATE TYPE pg_temp.\"Foo\" AS ENUM ('Bar', 'Baz')", &[])
         .unwrap();
 
@@ -168,6 +176,7 @@ fn missing_enum_variant() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn allow_mismatch_and_renaming() {
     #[derive(Debug, ToSql, FromSql, PartialEq)]
     #[kingbase(name = "foo", allow_mismatch)]
@@ -178,7 +187,7 @@ fn allow_mismatch_and_renaming() {
         Buz,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.execute("CREATE TYPE pg_temp.foo AS ENUM ('bar', 'baz', 'buz')", &[])
         .unwrap();
 
@@ -187,6 +196,7 @@ fn allow_mismatch_and_renaming() {
 }
 
 #[test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 fn wrong_name_and_allow_mismatch() {
     #[derive(Debug, ToSql, FromSql, PartialEq)]
     #[kingbase(allow_mismatch)]
@@ -194,7 +204,7 @@ fn wrong_name_and_allow_mismatch() {
         Bar,
     }
 
-    let mut conn = Client::connect("user=postgres host=localhost port=5433", NoTls).unwrap();
+    let mut conn = crate::connect();
     conn.execute("CREATE TYPE pg_temp.foo AS ENUM ('Bar', 'Baz')", &[])
         .unwrap();
 

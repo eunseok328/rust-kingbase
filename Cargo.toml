@@ -12,5 +12,16 @@ members = [
 ]
 resolver = "2"
 
+[workspace.package]
+version = "0.1.0"
+repository = "https://github.com/king-db/rust-kingbase"
+
+[workspace.dependencies]
+kingbase = { version = "0.1.0", path = "kingbase" }
+kingbase-derive = { version = "0.1.0", path = "kingbase-derive" }
+kingbase-protocol = { version = "0.1.0", path = "kingbase-protocol" }
+kingbase-types = { version = "0.1.0", path = "kingbase-types" }
+tokio-kingbase = { version = "0.1.0", path = "tokio-kingbase", default-features = false }
+
 [profile.release]
 debug = 2

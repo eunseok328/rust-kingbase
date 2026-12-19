@@ -171,34 +171,31 @@ fn domain_body() -> TokenStream {
 fn composite_body(fields: &[Field]) -> TokenStream {
     let field_names = fields.iter().map(|f| &f.name);
     let field_idents = fields.iter().map(|f| &f.ident);
+    let indices = 0..fields.len();
 
     quote! {
         let fields = match *_type.kind() {
             kingbase_types::Kind::Composite(ref fields) => fields,
-            _ => unreachable!(),
+            _ => return std::result::Result::Err(std::convert::Into::into("expected a composite type")),
         };
+        let indices = kingbase_types::private::composite_field_indices(fields, [#(#field_names),*])
+            .ok_or("composite fields do not match one-to-one")?;
 
         buf.extend_from_slice(&(fields.len() as i32).to_be_bytes());
 
-        for field in fields {
+        for (field, index) in fields.iter().zip(indices) {
             buf.extend_from_slice(&field.type_().oid().to_be_bytes());
 
             let base = buf.len();
             buf.extend_from_slice(&[0; 4]);
-            let r = (|| {
+            let result = match index {
                 #(
-                    if field.matches_name(#field_names) {
-                        return kingbase_types::ToSql::to_sql(
-                            &self.#field_idents,
-                            field.type_(),
-                            buf,
-                        );
-                    }
+                    #indices => kingbase_types::ToSql::to_sql(&self.#field_idents, field.type_(), buf),
                 )*
-                unreachable!();
-            })();
+                _ => unreachable!(),
+            };
 
-            let count = match r? {
+            let count = match result? {
                 kingbase_types::IsNull::Yes => -1,
                 kingbase_types::IsNull::No => {
                     let len = buf.len() - base - 4;

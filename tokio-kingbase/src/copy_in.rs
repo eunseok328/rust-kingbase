@@ -198,7 +198,7 @@ where
 
     let (mut sender, receiver) = mpsc::channel(1);
     let receiver = CopyInReceiver::new(receiver);
-    let mut responses = client.send(RequestMessages::CopyIn(receiver))?;
+    let mut responses = client.send(RequestMessages::CopyIn(receiver)).await?;
 
     sender
         .send(CopyInMessage::Message(FrontendMessage::Raw(buf)))

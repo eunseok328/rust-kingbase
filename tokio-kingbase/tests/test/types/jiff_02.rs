@@ -12,6 +12,7 @@ use crate::connect;
 use crate::types::test_type;
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_datetime_params() {
     fn make_check(s: &str) -> (Option<DateTime>, &str) {
         (Some(s.trim_matches('\'').parse().unwrap()), s)
@@ -29,6 +30,7 @@ async fn test_datetime_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_with_special_datetime_params() {
     fn make_check(s: &str) -> (Timestamp<DateTime>, &str) {
         (Timestamp::Value(s.trim_matches('\'').parse().unwrap()), s)
@@ -47,6 +49,7 @@ async fn test_with_special_datetime_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_timestamp_params() {
     fn make_check(s: &str) -> (Option<JiffTimestamp>, &str) {
         (Some(s.trim_matches('\'').parse().unwrap()), s)
@@ -64,6 +67,7 @@ async fn test_timestamp_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_with_special_timestamp_params() {
     fn make_check(s: &str) -> (Timestamp<JiffTimestamp>, &str) {
         (Timestamp::Value(s.trim_matches('\'').parse().unwrap()), s)
@@ -82,6 +86,7 @@ async fn test_with_special_timestamp_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_date_params() {
     fn make_check(s: &str) -> (Option<JiffDate>, &str) {
         (Some(s.trim_matches('\'').parse().unwrap()), s)
@@ -99,6 +104,7 @@ async fn test_date_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_with_special_date_params() {
     fn make_check(s: &str) -> (Date<JiffDate>, &str) {
         (Date::Value(s.trim_matches('\'').parse().unwrap()), s)
@@ -117,6 +123,7 @@ async fn test_with_special_date_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_time_params() {
     fn make_check(s: &str) -> (Option<Time>, &str) {
         (Some(s.trim_matches('\'').parse().unwrap()), s)
@@ -134,6 +141,7 @@ async fn test_time_params() {
 }
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_special_params_without_wrapper() {
     async fn assert_overflows<T>(client: &mut Client, val: &str, sql_type: &str)
     where
@@ -158,7 +166,7 @@ async fn test_special_params_without_wrapper() {
         assert_eq!(err.to_string(), "error deserializing column 0");
     }
 
-    let mut client = connect("user=postgres").await;
+    let mut client = connect().await;
 
     assert_overflows::<DateTime>(&mut client, "'-infinity'", "timestamp").await;
     assert_overflows::<DateTime>(&mut client, "'infinity'", "timestamp").await;

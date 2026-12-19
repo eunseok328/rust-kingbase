@@ -193,7 +193,10 @@ fn sqlserver_jdbc_fixed_binary_and_tinyint_types_keep_verified_boundaries() {
 
     assert!(!<i8 as ToSql>::accepts(&Type::SQLSERVER_TINYINT));
     assert!(!<SqlServerTinyInt as ToSql>::accepts(&Type::MYSQL_TINYINT));
-    assert!(!<Vec<u8> as ToSql>::accepts(&Type::SQLSERVER_ROWVERSION));
+    assert!(<Vec<u8> as FromSql<'_>>::accepts(
+        &Type::SQLSERVER_ROWVERSION
+    ));
+    assert!(<Vec<u8> as ToSql>::accepts(&Type::SQLSERVER_ROWVERSION));
 }
 
 #[test]

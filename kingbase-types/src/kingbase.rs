@@ -16,6 +16,10 @@ use crate::{FromSql, IsNull, Kind, ToSql, Type};
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SqlServerTinyInt(pub u8);
 
+/// A KingbaseES MySQL-compatible `TINYINT UNSIGNED` stored as a four-byte integer on the wire.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MySqlUnsignedTinyInt(pub u8);
+
 /// A finite KingbaseES MySQL-compatible `sys.date` value.
 ///
 /// The complete supported range is November 24, 4714 BC through December 31,
@@ -292,6 +296,7 @@ impl OracleRowId {
     ///
     /// Prefer [`OracleRowId::try_from_bytes`] for values that do not come
     /// directly from a trusted KingbaseES server.
+    /// Invalid payloads are displayed as hexadecimal, prefixed with `0x`.
     pub fn new(bytes: impl Into<Vec<u8>>) -> OracleRowId {
         OracleRowId(bytes.into())
     }
@@ -336,7 +341,14 @@ impl FromStr for OracleRowId {
 
 impl fmt::Display for OracleRowId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_text().map_err(|_| fmt::Error)?)
+        if let Ok(text) = self.to_text() {
+            return f.write_str(&text);
+        }
+        f.write_str("0x")?;
+        for byte in &self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
     }
 }
 
@@ -639,17 +651,17 @@ impl OracleDsInterval {
 
     /// Returns the signed minute component within the hour.
     pub fn minutes(self) -> i32 {
-        ((self.nanoseconds.abs() / 60_000_000_000) % 60) as i32 * self.nanoseconds.signum() as i32
+        ((self.nanoseconds / 60_000_000_000) % 60) as i32
     }
 
     /// Returns the signed second component within the minute.
     pub fn seconds(self) -> i32 {
-        ((self.nanoseconds.abs() / 1_000_000_000) % 60) as i32 * self.nanoseconds.signum() as i32
+        ((self.nanoseconds / 1_000_000_000) % 60) as i32
     }
 
     /// Returns the signed nanosecond component within the second.
     pub fn subsecond_nanoseconds(self) -> i32 {
-        (self.nanoseconds.abs() % 1_000_000_000) as i32 * self.nanoseconds.signum() as i32
+        (self.nanoseconds % 1_000_000_000) as i32
     }
 }
 
@@ -729,8 +741,9 @@ impl TimeTz {
     pub const MICROSECONDS_PER_DAY: i64 = 86_400_000_000;
 
     /// Creates a TIMETZ value from microseconds since midnight and seconds east of UTC.
+    /// The microsecond range includes 24:00:00.
     pub fn new(microseconds: i64, utc_offset_seconds: i32) -> Result<TimeTz, TimeTzError> {
-        if !(0..Self::MICROSECONDS_PER_DAY).contains(&microseconds) {
+        if !(0..=Self::MICROSECONDS_PER_DAY).contains(&microseconds) {
             return Err(TimeTzError::TimeOutOfRange { microseconds });
         }
         if !(-57_599..=57_599).contains(&utc_offset_seconds) {
@@ -828,6 +841,39 @@ impl SqlServerDateTime2 {
     }
 }
 
+#[cfg(any(
+    feature = "with-chrono-0_4",
+    feature = "with-time-0_2",
+    feature = "with-time-0_3",
+    feature = "with-jiff-0_1",
+    feature = "with-jiff-0_2"
+))]
+impl SqlServerDateTime2 {
+    fn validate_day(days: i64) -> Result<(), &'static str> {
+        // Days from 2000-01-01 to 0001-01-01 and 9999-12-31.
+        if !(-730_119..=2_921_939).contains(&days) {
+            return Err("SQL Server DATETIME2 requires years 0001 through 9999");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn from_day_and_time(days: i64, time: SqlServerTime) -> Result<Self, &'static str> {
+        Self::validate_day(days)?;
+        Ok(Self::new(
+            days * SqlServerTime::TICKS_PER_DAY + time.ticks(),
+        ))
+    }
+
+    pub(crate) fn day_and_time(self) -> Result<(i64, SqlServerTime), &'static str> {
+        let days = self.ticks.div_euclid(SqlServerTime::TICKS_PER_DAY);
+        Self::validate_day(days)?;
+        let time = SqlServerTime {
+            ticks: self.ticks.rem_euclid(SqlServerTime::TICKS_PER_DAY),
+        };
+        Ok((days, time))
+    }
+}
+
 /// A KingbaseES SQL Server-compatible `sys.time` value.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SqlServerTime {
@@ -850,6 +896,46 @@ impl SqlServerTime {
     /// Returns the 100-nanosecond ticks since midnight.
     pub fn ticks(self) -> i64 {
         self.ticks
+    }
+}
+
+#[cfg(any(
+    feature = "with-chrono-0_4",
+    feature = "with-time-0_2",
+    feature = "with-time-0_3",
+    feature = "with-jiff-0_1",
+    feature = "with-jiff-0_2"
+))]
+impl SqlServerTime {
+    pub(crate) fn from_clock(
+        hour: u8,
+        minute: u8,
+        second: u8,
+        nanos: u32,
+    ) -> Result<Self, &'static str> {
+        if hour >= 24 || minute >= 60 || second >= 60 {
+            return Err("SQL Server time requires a valid time of day");
+        }
+        if nanos >= 1_000_000_000 || nanos % 100 != 0 {
+            return Err(
+                "SQL Server time requires 100-nanosecond precision and cannot represent leap seconds",
+            );
+        }
+        let seconds = i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
+        Ok(Self {
+            ticks: seconds * Self::TICKS_PER_SECOND + i64::from(nanos / 100),
+        })
+    }
+
+    pub(crate) fn clock(self) -> (u8, u8, u8, u32) {
+        let seconds = self.ticks / Self::TICKS_PER_SECOND;
+        let nanos = (self.ticks % Self::TICKS_PER_SECOND) as u32 * 100;
+        (
+            (seconds / 3600) as u8,
+            ((seconds / 60) % 60) as u8,
+            (seconds % 60) as u8,
+            nanos,
+        )
     }
 }
 
@@ -887,6 +973,9 @@ impl SqlServerMoney {
     /// The number of stored units in one monetary unit.
     pub const SCALE: i64 = 10_000;
 
+    #[cfg(any(feature = "with-rust_decimal-1", feature = "with-bigdecimal-0_4"))]
+    pub(crate) const SCALE_DIGITS: i64 = 4;
+
     /// Creates a value from its exact scaled integer representation.
     pub fn new(scaled_value: i64) -> SqlServerMoney {
         SqlServerMoney { scaled_value }
@@ -895,6 +984,42 @@ impl SqlServerMoney {
     /// Returns the exact integer scaled by [`SqlServerMoney::SCALE`].
     pub fn scaled_value(self) -> i64 {
         self.scaled_value
+    }
+
+    #[cfg(any(feature = "with-rust_decimal-1", feature = "with-bigdecimal-0_4"))]
+    pub(crate) fn from_decimal(coefficient: &str, scale: i64) -> Result<Self, &'static str> {
+        if coefficient == "0" {
+            return Ok(Self::new(0));
+        }
+        if scale > Self::SCALE_DIGITS {
+            let precision_error = "SQL Server money supports at most four fractional digits";
+            let excess =
+                usize::try_from(scale - Self::SCALE_DIGITS).map_err(|_| precision_error)?;
+            let split = coefficient
+                .len()
+                .checked_sub(excess)
+                .ok_or(precision_error)?;
+            let (kept, discarded) = coefficient.split_at(split);
+            if discarded.bytes().any(|byte| byte != b'0') {
+                return Err(precision_error);
+            }
+            return kept
+                .parse()
+                .map(Self::new)
+                .map_err(|_| "SQL Server MONEY value out of range");
+        }
+
+        let range_error = "SQL Server MONEY value out of range";
+        let multiplier = Self::SCALE_DIGITS
+            .checked_sub(scale)
+            .and_then(|digits| u32::try_from(digits).ok())
+            .and_then(|digits| 10_i64.checked_pow(digits))
+            .ok_or(range_error)?;
+        let value = coefficient.parse::<i64>().map_err(|_| range_error)?;
+        value
+            .checked_mul(multiplier)
+            .map(Self::new)
+            .ok_or(range_error)
     }
 }
 
@@ -1099,31 +1224,95 @@ impl fmt::Display for MySqlBitError {
 
 impl Error for MySqlBitError {}
 
-/// An error returned when constructing or decoding a [`MySqlTime`] value
-/// outside KingbaseES MySQL TIME's supported range.
+/// An error returned when constructing or decoding a [`MySqlTime`] value.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct MySqlTimeError {
-    micros: i64,
+    kind: MySqlTimeErrorKind,
+}
+
+/// The reason a [`MySqlTime`] value could not be constructed or decoded.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MySqlTimeErrorKind {
+    /// The signed duration exceeds the KingbaseES MySQL TIME range.
+    OutOfRange {
+        /// The rejected signed microsecond duration.
+        micros: i64,
+    },
+    /// One or more components exceeded their individual limits.
+    InvalidComponents {
+        /// The supplied minute component.
+        minutes: u8,
+        /// The supplied second component.
+        seconds: u8,
+        /// The supplied microsecond component.
+        microseconds: u32,
+    },
+    /// The sign was negative and the magnitude was zero.
+    NegativeZero,
+    /// The magnitude was too large to represent as signed microseconds.
+    Overflow,
 }
 
 impl MySqlTimeError {
-    /// Returns the rejected signed microsecond duration.
+    /// Returns the reason the value was rejected.
+    pub fn kind(self) -> MySqlTimeErrorKind {
+        self.kind
+    }
+
+    /// Returns the rejected signed duration for an out-of-range value.
+    ///
+    /// For compatibility this returns `0` for negative zero and `i64::MAX`
+    /// for invalid components or overflow. Use [`Self::kind`] for details.
     pub fn micros(self) -> i64 {
-        self.micros
+        match self.kind {
+            MySqlTimeErrorKind::OutOfRange { micros } => micros,
+            MySqlTimeErrorKind::NegativeZero => 0,
+            MySqlTimeErrorKind::InvalidComponents { .. } | MySqlTimeErrorKind::Overflow => i64::MAX,
+        }
     }
 }
 
 impl fmt::Display for MySqlTimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "mysql time duration is out of range: {} microseconds",
-            self.micros
-        )
+        match self.kind {
+            MySqlTimeErrorKind::OutOfRange { micros } => write!(
+                f,
+                "mysql time duration is out of range: {micros} microseconds"
+            ),
+            MySqlTimeErrorKind::InvalidComponents {
+                minutes,
+                seconds,
+                microseconds,
+            } => write!(
+                f,
+                "invalid MySQL TIME components (minutes={minutes}, seconds={seconds}, microseconds={microseconds})"
+            ),
+            MySqlTimeErrorKind::NegativeZero => {
+                f.write_str("negative zero is not a valid MySQL TIME")
+            }
+            MySqlTimeErrorKind::Overflow => {
+                f.write_str("MySQL TIME magnitude exceeds the signed microsecond range")
+            }
+        }
     }
 }
 
 impl Error for MySqlTimeError {}
+
+#[cfg(any(
+    feature = "with-chrono-0_4",
+    feature = "with-time-0_2",
+    feature = "with-time-0_3",
+    feature = "with-jiff-0_1",
+    feature = "with-jiff-0_2"
+))]
+pub(crate) fn validate_time_of_day(ty: &Type, micros: i64) -> Result<i64, &'static str> {
+    if *ty == Type::MYSQL_SYS_TIME && !(0..TimeTz::MICROSECONDS_PER_DAY).contains(&micros) {
+        return Err("MySQL TIME is outside the time-of-day range; use MySqlTime for durations");
+    }
+    Ok(micros)
+}
 
 /// A MySQL `YEAR` value.
 ///
@@ -1191,17 +1380,18 @@ impl MySqlTime {
     /// Creates a MySQL TIME duration from signed microseconds.
     pub fn new(micros: i64) -> Result<MySqlTime, MySqlTimeError> {
         if !(-Self::MAX_MICROS..=Self::MAX_MICROS).contains(&micros) {
-            return Err(MySqlTimeError { micros });
+            return Err(MySqlTimeError {
+                kind: MySqlTimeErrorKind::OutOfRange { micros },
+            });
         }
         Ok(MySqlTime { micros })
     }
 
     /// Creates a TIME value from MySQL-style components.
     ///
-    /// The sign applies to the complete magnitude.  Minutes, seconds and
-    /// microseconds are validated using the same ranges as mature MySQL
-    /// drivers; the Kingbase wire representation is still the signed
-    /// microsecond value handled by [`FromSql`] and [`ToSql`] below.
+    /// The sign applies to the complete magnitude. A leap second (60) is
+    /// carried into the next minute before checking the TIME range. The
+    /// signed microsecond wire format cannot preserve the leap-second marker.
     pub fn from_parts(
         negative: bool,
         hours: u32,
@@ -1209,8 +1399,14 @@ impl MySqlTime {
         seconds: u8,
         microseconds: u32,
     ) -> Result<MySqlTime, MySqlTimeError> {
-        if minutes >= 60 || seconds >= 60 || microseconds >= 1_000_000 {
-            return Err(MySqlTimeError { micros: i64::MAX });
+        if minutes >= 60 || seconds > 60 || microseconds >= 1_000_000 {
+            return Err(MySqlTimeError {
+                kind: MySqlTimeErrorKind::InvalidComponents {
+                    minutes,
+                    seconds,
+                    microseconds,
+                },
+            });
         }
 
         let magnitude = i64::from(hours)
@@ -1218,9 +1414,13 @@ impl MySqlTime {
             .and_then(|value| value.checked_add(i64::from(minutes) * 60_000_000))
             .and_then(|value| value.checked_add(i64::from(seconds) * 1_000_000))
             .and_then(|value| value.checked_add(i64::from(microseconds)))
-            .ok_or(MySqlTimeError { micros: i64::MAX })?;
+            .ok_or(MySqlTimeError {
+                kind: MySqlTimeErrorKind::Overflow,
+            })?;
         if negative && magnitude == 0 {
-            return Err(MySqlTimeError { micros: 0 });
+            return Err(MySqlTimeError {
+                kind: MySqlTimeErrorKind::NegativeZero,
+            });
         }
         let micros = if negative { -magnitude } else { magnitude };
         MySqlTime::new(micros)
@@ -1284,7 +1484,9 @@ impl MySqlTime {
             .checked_mul(1_000_000)
             .and_then(|value| value.checked_add(u64::from(duration.subsec_micros())))
             .and_then(|value| i64::try_from(value).ok())
-            .ok_or(MySqlTimeError { micros: i64::MAX })?;
+            .ok_or(MySqlTimeError {
+                kind: MySqlTimeErrorKind::Overflow,
+            })?;
         MySqlTime::new(micros)
     }
 }
@@ -1439,7 +1641,7 @@ fn accepts_oracle_rowid(ty: &Type) -> bool {
 }
 
 fn accepts_oracle_xmltype(ty: &Type) -> bool {
-    if ty.name() != "xmltype" || ty.schema() != "public" {
+    if ty.name() != "xmltype" || !matches!(ty.schema(), "public" | "sys" | "pg_catalog") {
         return false;
     }
 
@@ -1473,7 +1675,7 @@ fn accepts_sqlserver_time(ty: &Type) -> bool {
     ty == &Type::SQLSERVER_SYS_TIME
 }
 
-fn accepts_sqlserver_money(ty: &Type) -> bool {
+pub(crate) fn accepts_sqlserver_money(ty: &Type) -> bool {
     matches!(*ty, Type::SQLSERVER_SYS_MONEY | Type::SQLSERVER_SMALLMONEY)
 }
 
@@ -1635,7 +1837,6 @@ impl ToSql for MySqlJsonPath {
     to_sql_checked!();
 }
 
-/*
 impl<'a> FromSql<'a> for MySqlYear {
     fn from_sql(_: &Type, raw: &'a [u8]) -> Result<MySqlYear, Box<dyn Error + Sync + Send>> {
         let value = kingbase_protocol::types::int4_from_sql(raw)?;
@@ -1659,7 +1860,6 @@ impl ToSql for MySqlYear {
 
     to_sql_checked!();
 }
-*/
 
 impl<'a> FromSql<'a> for OracleYmInterval {
     fn from_sql(_: &Type, raw: &'a [u8]) -> Result<OracleYmInterval, Box<dyn Error + Sync + Send>> {
@@ -1987,6 +2187,28 @@ impl ToSql for SqlServerTinyInt {
     to_sql_checked!();
 }
 
+impl<'a> FromSql<'a> for MySqlUnsignedTinyInt {
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        let value = i32::from_sql(ty, raw)?;
+        Ok(Self(u8::try_from(value)?))
+    }
+
+    accepts!(MYSQL_UNSIGNED_TINYINT, INT4);
+}
+
+impl ToSql for MySqlUnsignedTinyInt {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        i32::from(self.0).to_sql(ty, out)
+    }
+
+    accepts!(MYSQL_UNSIGNED_TINYINT, INT4);
+    to_sql_checked!();
+}
+
 impl<'a> FromSql<'a> for MySqlTime {
     fn from_sql(_: &Type, raw: &'a [u8]) -> Result<MySqlTime, Box<dyn Error + Sync + Send>> {
         MySqlTime::new(kingbase_protocol::types::time_from_sql(raw)?).map_err(Into::into)
@@ -2245,7 +2467,11 @@ pub(crate) mod oracle_json {
                     b'\\' => {
                         let escaped = *self.raw.get(self.pos)?;
                         self.pos += 1;
-                        self.out.extend_from_slice(&[b'\\', escaped]);
+                        if quote == b'\'' && escaped == quote {
+                            self.out.push(escaped);
+                        } else {
+                            self.out.extend_from_slice(&[b'\\', escaped]);
+                        }
                     }
                     b'"' => self.out.extend_from_slice(b"\\\""),
                     0..=31 => return None,

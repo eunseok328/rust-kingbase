@@ -52,8 +52,7 @@ impl<T: ToSql> ToSql for Date<T> {
     to_sql_checked!();
 }
 
-/// A wrapper that can be used to represent infinity with `Type::Timestamp` and `Type::Timestamptz`
-/// types.
+/// A wrapper for the infinity values in `TIMESTAMP`, `TIMESTAMPTZ`, and Oracle `DATE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Timestamp<T> {
     /// Represents `infinity`, a timestamp that is later than all other timestamps.
@@ -74,7 +73,7 @@ impl<'a, T: FromSql<'a>> FromSql<'a> for Timestamp<T> {
     }
 
     fn accepts(ty: &Type) -> bool {
-        matches!(*ty, Type::TIMESTAMP | Type::TIMESTAMPTZ if T::accepts(ty))
+        matches!(*ty, Type::TIMESTAMP | Type::TIMESTAMPTZ | Type::ORACLE_SYS_DATE if T::accepts(ty))
     }
 }
 
@@ -95,7 +94,7 @@ impl<T: ToSql> ToSql for Timestamp<T> {
     }
 
     fn accepts(ty: &Type) -> bool {
-        matches!(*ty, Type::TIMESTAMP | Type::TIMESTAMPTZ if T::accepts(ty))
+        matches!(*ty, Type::TIMESTAMP | Type::TIMESTAMPTZ | Type::ORACLE_SYS_DATE if T::accepts(ty))
     }
 
     to_sql_checked!();

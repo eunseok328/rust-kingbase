@@ -6,7 +6,7 @@
 //! use kingbase::{Client, NoTls};
 //!
 //! # fn main() -> Result<(), kingbase::Error> {
-//! let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
+//! let mut client = Client::connect("host=localhost user=system", NoTls)?;
 //!
 //! client.batch_execute("
 //!     CREATE TABLE person (
@@ -72,8 +72,9 @@
 
 pub use fallible_iterator;
 pub use tokio_kingbase::{
-    Column, IsolationLevel, Notification, Portal, SimpleQueryMessage, Socket, Statement,
-    ToStatement, error, row, tls, types,
+    CallParameterDirection, Column, CompatibleMode, CompatibleModeProbe, IsolationLevel,
+    Notification, Portal, SimpleQueryMessage, Socket, Statement, ToStatement, error, row, tls,
+    types,
 };
 
 pub use crate::cancel_token::CancelToken;

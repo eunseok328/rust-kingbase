@@ -193,12 +193,15 @@ fn composite_body(ident: &Ident, fields: &[Field]) -> TokenStream {
         .collect::<Vec<_>>();
     let field_names = &fields.iter().map(|f| &f.name).collect::<Vec<_>>();
     let field_idents = &fields.iter().map(|f| &f.ident).collect::<Vec<_>>();
+    let indices = 0..fields.len();
 
     quote! {
         let fields = match *_type.kind() {
             kingbase_types::Kind::Composite(ref fields) => fields,
-            _ => unreachable!(),
+            _ => return std::result::Result::Err(std::convert::Into::into("expected a composite type")),
         };
+        let indices = kingbase_types::private::composite_field_indices(fields, [#(#field_names),*])
+            .ok_or("composite fields do not match one-to-one")?;
 
         let mut buf = buf;
         let num_fields = kingbase_types::private::read_be_i32(&mut buf)?;
@@ -211,26 +214,25 @@ fn composite_body(ident: &Ident, fields: &[Field]) -> TokenStream {
             let mut #temp_vars = std::option::Option::None;
         )*
 
-        for field in fields {
+        for (field, index) in fields.iter().zip(indices) {
             let oid = kingbase_types::private::read_be_i32(&mut buf)? as u32;
             if oid != field.type_().oid() {
                 return std::result::Result::Err(std::convert::Into::into("unexpected OID"));
             }
 
-            #(
-                if field.matches_name(#field_names) {
-                    #temp_vars = std::option::Option::Some(
-                        kingbase_types::private::read_value(field.type_(), &mut buf)?);
-                    continue;
-                }
-            )*
-            unreachable!();
+            match index {
+                #(
+                    #indices => {
+                        #temp_vars = std::option::Option::Some(
+                            kingbase_types::private::read_value(field.type_(), &mut buf)?);
+                    }
+                )*
+                _ => unreachable!(),
+            }
         }
 
         std::result::Result::Ok(#ident {
             #(
-                // A field is left unset if the server's composite type omitted it
-                // (e.g. reported a duplicate field name); error rather than panic.
                 #field_idents: #temp_vars.ok_or("composite type is missing a field")?,
             )*
         })

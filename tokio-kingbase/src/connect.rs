@@ -58,7 +58,7 @@ where
             .get(i)
             .or_else(|| config.port.first())
             .copied()
-            .unwrap_or(5432);
+            .unwrap_or(crate::config::DEFAULT_PORT);
 
         // The value of host is used as the hostname for TLS validation,
         let hostname = match host {

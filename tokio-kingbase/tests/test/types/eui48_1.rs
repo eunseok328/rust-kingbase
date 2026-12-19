@@ -3,6 +3,7 @@ use eui48_1::MacAddress;
 use crate::types::test_type;
 
 #[tokio::test]
+#[ignore = "requires KINGBASE_TEST_URL"]
 async fn test_eui48_params() {
     test_type(
         "MACADDR",

@@ -1,11 +1,10 @@
 [package]
 name = "kingbase-types"
-version = "0.2.14"
-authors = ["Steven Fackler <sfackler@gmail.com>"]
+version.workspace = true
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Conversions between Rust and Kingbase values"
-repository = "https://github.com/eunseok328/rust-kingbase"
+repository.workspace = true
 readme = "../README.md"
 keywords = ["database", "kingbase", "sql"]
 categories = ["database"]
@@ -40,8 +39,8 @@ with-time-0_3 = ["time-03"]
 [dependencies]
 bytes = "1.11"
 fallible-iterator = "0.2"
-kingbase-protocol = { version = "0.6.12", path = "../kingbase-protocol" }
-kingbase-derive = { version = "0.4.9", optional = true, path = "../kingbase-derive" }
+kingbase-protocol = { workspace = true }
+kingbase-derive = { workspace = true, optional = true }
 
 array-init = { version = "2", optional = true }
 bit-vec-06 = { version = "0.6", package = "bit-vec", optional = true }
@@ -55,8 +54,6 @@ chrono-04 = { version = "0.4.33", package = "chrono", default-features = false, 
 ], optional = true }
 cidr-02 = { version = "0.2", package = "cidr", optional = true }
 cidr-03 = { version = "0.3", package = "cidr", optional = true }
-# eui48-04 will stop compiling and support will be removed
-# See https://github.com/rust-postgres/rust-postgres/issues/1073
 eui48-04 = { version = "0.4.6", package = "eui48", optional = true }
 eui48-1 = { version = "1.0", package = "eui48", optional = true, default-features = false }
 geo-types-06 = { version = "0.6", package = "geo-types", optional = true }
